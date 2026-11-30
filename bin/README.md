@@ -77,6 +77,9 @@ command, link or extension API that starts a terminal thread.
   `remoteControlAtStartup: false` through `--settings`, because the shared `settings.json` turns it on.
 - **MCP servers come from main.** Each launch passes main's user servers, plus main's
   servers for that folder, through `--mcp-config`. Add a server once, on main.
+- **Folder trust comes from main.** If main trusts the launch folder (or a parent of it),
+  the launch marks that folder trusted in the profile's `.claude.json`, so a profile never
+  re-asks. Trust a folder once, on main.
 - **Agents talk across accounts.** `sessions/` (the local peer registry) is shared, so
   `ListAgents` and `SendMessage` reach agents on every profile over local sockets.
   `claude agents` and background-agent control stay per account.

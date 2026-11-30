@@ -316,6 +316,27 @@ EOF
   mf3=$(cd "$SB/www/acme/sub" && claude_cmd acme x | sed -n 's/^MCPFILE=//p')
   check "V6b3: another folder gets its own file, so parallel tabs don't clash" "differ" \
         "$([ -n "$mf3" ] && [ "$mf3" != "$mf" ] && echo differ || echo "same:$mf3")"
+  # folder trust follows main: main trusts $SB/www (a parent), so a launch in
+  # acme/sub marks that folder trusted in the profile; an untrusted folder stays untrusted
+  local tj
+  python3 -I - "$HOME/.claude.json" "$SB/www" <<'PY'
+import json, sys
+p, www = sys.argv[1:3]
+c = json.load(open(p)); c["projects"][www] = {"hasTrustDialogAccepted": True}
+json.dump(c, open(p, "w"))
+PY
+  printf '%s\n' '{"oauthAccount":{"x":1},"projects":{}}' > "$PROFILES_ROOT/acme/.claude.json"
+  chmod 600 "$PROFILES_ROOT/acme/.claude.json"
+  (cd "$SB/www/acme/sub" && claude_cmd acme x >/dev/null)
+  tj="$PROFILES_ROOT/acme/.claude.json"
+  check "V6e: a folder main trusts (via a parent) is trusted in the profile" "True" \
+        "$(python3 -c "import json;print(json.load(open('$tj'))['projects']['$SB/www/acme/sub'].get('hasTrustDialogAccepted'))")"
+  check "V6f: and the profile's other keys survive" "1" \
+        "$(python3 -c "import json;print(json.load(open('$tj'))['oauthAccount']['x'])")"
+  check "V6g: and .claude.json stays 0600" "600" "$(stat -f %Lp "$tj")"
+  (cd "$SB" && claude_cmd acme x >/dev/null)
+  check "V6h: a folder main does not trust stays untrusted" "absent" \
+        "$(python3 -c "import json;print('present' if '$SB' in json.load(open('$tj'))['projects'] else 'absent')")"
   out=$(cd "$SB" && CLAUDE_CONFIG_DIR="$PROFILES_ROOT/acme" claude_cmd "" x)
   check "V6c: main ignores a CLAUDE_CONFIG_DIR inherited from a profile shell" \
         "CFG=main" "$(head -1 <<<"$out")"

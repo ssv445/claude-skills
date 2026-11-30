@@ -152,19 +152,28 @@ except Exception: sys.exit(1)'
 # Control off: the shared settings.json turns it on at startup and --settings
 # beats user settings. The MCP file = main's user MCP servers plus main's
 # servers for this folder, so main stays the one list.
+# Folder trust also comes from main: if main trusts this folder (or a parent of
+# it), the profile's .claude.json gets the same trust for this folder, so a
+# profile never re-asks a trust question main already answered (2026-11-30).
+# Only the launch folder is touched, and only when the profile lacks it. A live
+# session that rewrites .claude.json can drop it; the next launch restores it.
 profile_compose() { # <dir> <cwd> <mcp-file>
   python3 -I - "$1" "$2" "$HOME/.claude.json" "$3" <<'PY'
 import json, os, sys
 d, cwd, main_json, mcp_file = sys.argv[1:5]
 
-def atomic(path, obj):
+def atomic(path, obj, mode=0o644):
     tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w") as fh:
+    # explicit mode: .claude.json holds the login, so it must stay 0600
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as fh:
         json.dump(obj, fh, indent=2)
+    os.chmod(tmp, mode)
     os.replace(tmp, path)   # parallel launches never see a half-written file
 
 atomic(os.path.join(d, "launch-settings.json"), {"remoteControlAtStartup": False})
 servers = {}
+m = {}
 try:
     m = json.load(open(main_json))
     servers.update(m.get("mcpServers", {}))
@@ -172,6 +181,26 @@ try:
 except Exception:
     pass
 atomic(mcp_file, {"mcpServers": servers})
+
+def trusted(cfg, path):
+    projects = cfg.get("projects", {}) if isinstance(cfg, dict) else {}
+    while True:
+        if projects.get(path, {}).get("hasTrustDialogAccepted") is True:
+            return True
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+
+prof_json = os.path.join(d, ".claude.json")
+try:
+    if trusted(m, cwd):
+        p = json.load(open(prof_json))
+        if not trusted(p, cwd):
+            p.setdefault("projects", {}).setdefault(cwd, {})["hasTrustDialogAccepted"] = True
+            atomic(prof_json, p, 0o600)
+except Exception:
+    pass   # never block a launch over trust; the dialog is the fallback
 PY
 }
 
