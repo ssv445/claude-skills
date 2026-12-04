@@ -1,15 +1,15 @@
 ---
 name: write-blog
-version: 5.0.0
+version: 6.0.0
 description: |
-  Write a complete blog post with iterative humanization (multi-model AI-detection
-  via codex + agy (Gemini-pinned), target avg score < 25, max 3 passes — scores treated as lint
-  signals, not hard gates), pre-gate agent-team
+  Write a complete blog post with an iterative humanize gate (the `write` skill:
+  humanizer, then a fingerprint scan, an independent fingerprint audit by codex or
+  agy, max 3 passes, no AI-likelihood score), pre-gate agent-team
   review (no raw AI output reaches user), curated internal + external links
   (3-way value grading by Claude + Codex + Agy (Gemini-pinned), hard caps 1-10 ext / 1-5 int),
   per-repo .write-blog.cfg site profile, expert persona reviews, and adversarial
-  fact-checking. v5: adds iterative humanize loop, external-CLI multi-model
-  scoring, and link curation.
+  fact-checking. v6: replaces the AI-detector score loop with the write
+  fingerprint gate; keeps external-CLI link grading and link curation.
 allowed-tools:
   - Read
   - Write
@@ -26,8 +26,8 @@ allowed-tools:
 
 # Write Blog Post
 
-Technical blog writer. v5 adds: per-repo site profile, multi-model AI-detection
-loop, link curation with 3-way grading, pre-gate review on every artifact.
+Technical blog writer. Per-repo site profile, humanize gate (`write` skill fingerprints),
+link curation with 3-way grading, pre-gate review on every artifact.
 
 ## Core Principles
 
@@ -35,7 +35,7 @@ loop, link curation with 3-way grading, pre-gate review on every artifact.
 2. **APP formula** for hooks, **Cialdini** for engagement
 3. **Two user gates** — outline + draft. Pre-gate agent review fixes consensus issues silently before showing user.
 4. **No raw AI output to user.** Every artifact passes through team review first.
-5. **Iterative humanization** — loop until avg AI-likelihood < 25 (max 3 passes), multi-model detection. Scores are lint signals; cap-reached surfaces to user, never publishes silently.
+5. **Humanize gate** — `humanizer`, then the `write` fingerprint scan and an independent fingerprint audit (codex or agy), max 3 passes. No AI-likelihood score. Nothing invented; still failing surfaces to the user with the scan output and open findings, never publishes silently.
 6. **Curated links** — at least 1 internal + 1 external; max 5 internal, 10 external; all graded.
 7. **Human imagery only** — realistic/natural, never sci-fi or abstract AI art.
 
@@ -78,7 +78,7 @@ Phase 4: Pre-gate Review Bundle
          (Loop-Integrity Filter on subagent outputs)
        → [GATE 2] user approves polished, fact-checked draft
 Phase 4.9: Link Curation & Insertion (3-way grade external + internal, caps + filter)
-Phase 5: Iterative Humanization Loop (max 3; codex + agy (Gemini-pinned) detect; target avg < 25)
+Phase 5: Humanize Gate (max 3 passes; write-skill scan + fingerprint check; codex/agy audit findings)
 Phase 5.x: Lint check
 Phase 6: Header image (Gemini)
 Phase 7: Write file
@@ -126,7 +126,7 @@ At the start of every phase, print one short status line to the user so they can
 
 ```
 [Phase 4.9] Grading 8 external + 5 internal link candidates...
-[Phase 5 iter 2] Running humanizer (focus: <top-3 reasons>)...
+[Phase 5 iter 2] Running humanizer (focus: <open findings>)...
 [Phase 8.1] Starting dev server, watching stdout for URL (timeout: 30s)...
 ```
 
@@ -136,7 +136,7 @@ Format: `[Phase N.x] <verb-ing> <object>...` — single line, single sentence, p
 
 `codex` and `agy` CLIs provide independent-model verification (`agy` pinned to a Gemini model preserves the Google-model perspective the deprecated `gemini` CLI used to give). Used for:
 
-- AI-detection scoring in humanization loop (Phase 5)
+- Independent fingerprint audit in the humanize gate (Phase 5): findings with quotes against `fingerprints.md`; no scoring, no rewriting
 - Value grading of links in audience context (Phase 4.9)
 
 Invocation:
@@ -146,7 +146,7 @@ codex exec "<prompt>" 2>/dev/null      # 30s timeout
 agy --model "Gemini 3.8 Flash (High)" --dangerously-skip-permissions -p "<prompt>" 2>/dev/null   # 30s timeout
 ```
 
-Both return text/JSON; parse score field. On failure of one, continue with the other and flag in final report. If both fail in humanize loop: skip detection, run 2 fixed humanizer passes, present to user with note. If both fail in link grading: drop to Claude-only, surface to user before insertion.
+Both return text (link grading expects JSON with a score field; the Phase 5 audit expects quoted findings). On failure of one, continue with the other and flag in final report. If both fail in the humanize gate: skip the independent read, run scan + own fingerprint check, flag in report. If both fail in link grading: drop to Claude-only, surface to user before insertion.
 
 ---
 
@@ -255,7 +255,7 @@ Explore for relatable examples: challenges the audience would face, solutions at
 
 ### 1.7 Site Profile (`.write-blog.cfg`)
 
-**Goal:** Detect once per repo, reuse forever. Stores posts dir, frontmatter shape, URL pattern, sitemap path, link policy, humanize thresholds.
+**Goal:** Detect once per repo, reuse forever. Stores posts dir, frontmatter shape, URL pattern, sitemap path, link policy, humanize `max_iterations` (old `target_score` / `band_*` keys are ignored).
 
 **Routine:**
 
@@ -699,15 +699,25 @@ Append to phase output (internal log; not part of post):
 
 ## Phase 5: Iterative Humanization Loop
 
-**Goal:** Drive avg AI-likelihood score below 25 (0-100 scale, lower = more human) using `humanizer` skill + multi-model detection. Max 5 iterations.
+**Goal:** Remove AI fingerprints using the `humanizer` skill, then pass the **humanize gate** (the `write` skill): a deterministic scan plus a fingerprint check, with no AI-likelihood score. Max 3 passes.
 
-**Why 25, not 10?** External LLM "AI detectors" (codex + agy) are not calibrated detectors — they are subjective judges using a prompt. Real human technical writing typically scores 15-25 because of necessary formal structures (lists, headings, code blocks, qualifying phrases). Forcing avg<10 risks over-humanizing into uncanny territory: fake quirks, lost technical precision, choppy pacing. The 25 ceiling is a *lint signal*: below it = clean; above it = inspect, don't auto-fail.
+**Humanize gate (the `write` skill):** run the `humanizer` skill on the full draft, then check the result:
+1. Scan: `python3 -I ~/.claude/skills/write/scripts/scan.py <draft> --name "<Product Name>"`. Save the output and print it in the run log/PR.
+2. Pass when all of these hold:
+   - zero `banned-phrase` hits and zero em dashes;
+   - every remaining scan hit and every S-strength finding from `~/.claude/skills/write/fingerprints.md` is either fixed or named as a deliberate choice with a one-line reason;
+   - no `[NEED: ...]` left in the text (each one is resolved from a real source, or the sentence is cut);
+   - nothing new invented: every number, name, quote and anecdote added during humanizing traces to the brief, the research notes or a cited source.
+3. Independent read: a different model (codex or agy) audits the final draft against `fingerprints.md` and returns findings with quotes. It audits; it does not rewrite and does not give a score.
+4. Max 3 humanize passes. Still failing → surface to the user with the scan output and the open findings (see 5.4).
+
+**Why no score?** LLM "AI detectors" are uncalibrated, misjudge clean human writing, and a loop chasing a number pushes the rewriter to invent anecdotes, stats and quirks. Fingerprints are checkable: a quoted sentence either has a fact behind it or not. Every fix comes from a fact; where the fact is missing, the humanizer leaves `[NEED: <fact>]`, never an invention.
 
 ### 5.1 Voice Calibration (one-time, before loop)
 
 Read 2-3 of the author's existing posts (from `cfg.posts.dir`). Build a `voice_profile` string capturing: typical sentence length range, humor pattern (dry / direct / none), directness level, common transition words, signature phrases.
 
-**This `voice_profile` is passed into every `/humanizer` invocation in the loop** as part of the focus arg, so the humanizer aligns rewrites with the author's existing voice rather than a generic "more human" target.
+**This `voice_profile` is passed into every `/humanizer` invocation in the loop** as part of the focus arg, so the humanizer aligns rewrites with the author's existing voice rather than a generic "more human" target. The `write` skill's voice rules apply where the repo has none.
 
 ### 5.2 Loop
 
@@ -715,14 +725,14 @@ Read 2-3 of the author's existing posts (from `cfg.posts.dir`). Build a `voice_p
 
 ```
 draft_v0 = post-Gate-2, post-link-insertion draft
-detector_reasons = []
+open_findings = []
 iteration = 0
 
 while iteration < cfg.humanize.max_iterations (default 3):
     iteration += 1
 
     # 1. Run humanizer
-    focus_arg = f"voice_profile: {voice_profile}; focus on: {detector_reasons}"
+    focus_arg = f"voice_profile: {voice_profile}; fix these findings from facts, never invent: {open_findings}"
     draft_v{iteration} = invoke /humanizer with input=draft_v{iteration-1}, focus=focus_arg
     # /humanizer returns the rewritten full markdown body
 
@@ -734,41 +744,48 @@ while iteration < cfg.humanize.max_iterations (default 3):
     apply consensus fixes by reverting flagged passages from draft_v{iteration-1}
     → updated draft_v{iteration}
 
-    # 3. AI-detection vote (parallel) on draft_v{iteration}
-    codex_response = codex exec "<detection prompt with draft_v{iteration} body>"
-    agy_response   = agy --model "Gemini 3.8 Flash (High)" --dangerously-skip-permissions -p "<detection prompt with draft_v{iteration} body>"
+    # 3. Humanize gate checks on draft_v{iteration}
+    scan_out = python3 -I ~/.claude/skills/write/scripts/scan.py draft_v{iteration} --name "<Product Name>"
+    # judge scan hits + S-strength findings against ~/.claude/skills/write/fingerprints.md
+    # list [NEED: ...] markers; check nothing new invented vs brief / research notes / cited sources
 
-    # 4. Parse with JSON fallback
-    for resp in [codex_response, agy_response]:
-        try: parse JSON directly
-        except: regex-extract first {...} block, parse that
-        if still failing: mark detector as failed for this iteration
-    if both detectors failed: apply Section 5.5 fallback
-    if one failed: continue with single-detector mode
+    # 4. Independent read (parallel, audit only: no rewrite, no score)
+    codex_findings = codex exec "<audit prompt (5.3) with draft_v{iteration} body>"
+    agy_findings   = agy --model "Gemini 3.8 Flash (High)" --dangerously-skip-permissions -p "<audit prompt (5.3) with draft_v{iteration} body>"
+    # keep a finding only if its quote exists verbatim in the draft and it passes fingerprints.md calibration
+    # one CLI failed: continue with the other; both failed: see 5.5
 
-    # 5. Compute avg + log
-    avg = mean of valid scores
-    iteration_log.append({iteration, codex_score, agy_score, avg, reasons})
+    # 5. Log
+    iteration_log.append({iteration, scan_out, open_findings, need_markers})
 
     # 6. Pass / continue / cap
-    if avg < cfg.humanize.target_score (default 25):
+    if gate passes (all four pass conditions above):
         draft_final = draft_v{iteration}
         EXIT loop  # PASS — proceed to 5.6
     elif iteration == cfg.humanize.max_iterations:
         SURFACE to user (see 5.4)
     else:
-        detector_reasons = top 3 reasons across both detectors
+        open_findings = remaining scan hits + audited findings (quoted)
         # next iteration uses these as focus arg
 ```
 
-### 5.3 Detection Prompt (used by both codex and agy)
+### 5.3 Audit Prompt (used by both codex and agy)
 
 ```
-You are an AI-text detector. Rate the following text 0-100 where:
-- 0   = clearly human-written, idiosyncratic, varied, opinionated
-- 100 = clearly AI-generated, formulaic, neutral, predictable
+You are auditing a blog post for AI-writing fingerprints. Use the fingerprint
+list below. Do NOT rewrite the text. Do NOT give a score.
+Return findings only, each with an exact quote from the text:
 
-Output ONLY valid JSON: {"score": N, "reasons": ["..."]}
+1. "<exact quote>"
+   type: <fingerprint id>
+   why: <one line>
+
+Report only findings you can quote verbatim. If you find none, say "No findings".
+
+Fingerprints:
+<<<
+[contents of ~/.claude/skills/write/fingerprints.md]
+>>>
 
 Text:
 <<<
@@ -776,35 +793,22 @@ Text:
 >>>
 ```
 
-Score interpretation (lint bands, all from cfg.humanize.*; not hard gates):
-- avg < `target_score` (default 25) → **clean**, exit loop
-- `band_noticeable`-`band_strong` (default 25-40) → noticeable patterns, continue with detector reasons fed back into next humanizer pass
-- `band_strong`-`band_critical` (default 40-60) → strong AI signature, continue + escalate after iteration 3 with "Loss Detector veto" check (don't strip technical signal to hit a number)
-- ≥ `band_critical` (default 60) → fundamental issue, surface to user immediately for restructuring decision
+The audit is input, not a vote. Discard any finding whose quote is not in the draft. A finding the author keeps as a deliberate choice needs a one-line reason, logged with the scan output.
 
-### 5.4 Cap Reached Without Pass
+### 5.4 Still Failing After 3 Passes
 
-If after 5 iterations avg ≥ 25:
-
-```markdown
-## Humanization Loop — Cap Reached
-| Iter | codex | agy | avg | top reasons |
-|------|-------|--------|-----|-------------|
-| 1 | ... | ... | ... | ... |
-| ... |
-| 5 | ... | ... | ... | ... |
-```
+If after `max_iterations` passes the gate still fails, surface to the user with the last scan output and the open findings (quoted), plus any unresolved `[NEED: ...]` markers:
 
 AskUserQuestion:
-- Accept current state (publish despite score)
-- Apply targeted manual fix on flagged sections
+- Accept current state (publish with the open findings listed above)
+- Apply targeted manual fix on the flagged sections (supply the missing facts)
 - Abandon — restructure draft
 
 ### 5.5 Both External CLIs Fail
 
-If neither codex nor agy responds in a given iteration: skip detection that iteration, run 2 fixed humanizer passes (current + one more), present to user with note "AI-detection unavailable; humanizer ran 2 fixed passes."
+If neither codex nor agy responds in a given iteration: skip the independent read for that iteration. The scan and the fingerprint check still run. Flag in the final report: "Independent read unavailable; gate ran on scan + own fingerprint check only."
 
-If only one CLI responds: continue with single-detector mode (no avg, just that score). Flag in final report.
+If only one CLI responds: continue with that one. Flag in final report.
 
 ### 5.6 Post-Humanize Link & Claim Audit (MANDATORY)
 
@@ -982,7 +986,7 @@ If Chrome tools unavailable: ask user to preview at `$DEV_URL + cfg.url.post_pat
 **Title:** [title] ([X] chars) | **Meta:** [excerpt] ([X] chars)
 **Word Count:** ~[X]
 **External links:** [N]/10 | **Internal links:** [N]/5
-**Humanize avg score:** [N]/100 (after [I] iterations)
+**Humanize gate:** [PASS/surfaced] after [I] passes | scan: [hits left] (deliberate choices: [N]) | open findings: [N] | independent read: [codex/agy/none]
 **Target Audience:** [who] | **How It Helps:** [specific value]
 
 ### Next Steps
@@ -1013,11 +1017,11 @@ Or invoke `/commit`.
 | Site profile detection ambiguous | Ask user which posts dir |
 | Internal link candidates < 1 after grading | Fail loud, present top-3 by raw overlap |
 | External link candidates < 1 after grading | Fail loud, ask user for replacement URLs |
-| Humanization cap (5 iter) hit, avg ≥ 25 | Surface trace; accept / manual fix / restructure |
+| Humanize gate still failing after 3 passes | Surface scan output + open findings; accept / manual fix / restructure |
 | Pre-gate review retries (2) exhausted | Escalate to user with diagnosis |
 | Codex CLI fails | Continue with agy only, flag in summary |
 | agy CLI fails | Continue with Codex only, flag in summary |
-| Both external CLIs fail (humanize) | Skip detection, 2 fixed humanizer passes, flag |
+| Both external CLIs fail (humanize) | Skip independent read; scan + own fingerprint check only, flag |
 | Both external CLIs fail (link grade) | Drop to Claude-only, surface to user before insertion |
 
 ---
@@ -1042,11 +1046,11 @@ Or invoke `/commit`.
 ```
 Workflow: Audience → Research → Site Profile → Outline → Expert Review → [GATE 1]
        → Draft (with bare ref list) → Fact Check + Expert Review → [GATE 2]
-       → Link Curation (3-way grade) → Iterative Humanize Loop (max 3, avg<25)
+       → Link Curation (3-way grade) → Humanize Gate (max 3 passes, write-skill fingerprints)
        → Lint → Image → Write → Visual Test → Commit
 
 REQUIRED: Target audience (ask if missing)
-MANDATORY: Humanization loop (run until avg<25 or max 3 passes; scores are lint signals)
+MANDATORY: Humanize gate (scan clean or each hit a named choice, no [NEED:] left, nothing invented; max 3 passes; no scores)
 Title: max 46 chars (60 with suffix)
 Meta: 120-160 chars
 External links: ≥1, ≤10 (per cfg)
@@ -1069,5 +1073,7 @@ Images: Human/realistic/natural — NO sci-fi/abstract/AI art
 **[Neil Patel](https://neilpatel.com/blog/how-to-write-blog-post/)** — APP Formula, short paragraphs, end with question, subheadings for skimmability.
 
 **[Robert Cialdini](https://www.influenceatwork.com/)** — 6 Principles of Persuasion applied to content.
+
+**v6 (2026-12-04):** Phase 5 AI-detector score loop (avg < 25, bands) replaced by the `write` fingerprint gate: scan, fingerprint check, independent codex/agy audit with quoted findings, max 3 passes, nothing invented. `.write-blog.cfg` humanize keys reduced to `max_iterations`.
 
 **v5 (2026-05-01):** Iterative humanization with multi-model detection (codex + agy, Gemini-pinned), per-repo `.write-blog.cfg`, link curation with 3-way value grading, pre-gate review pattern, loop-integrity filter team.

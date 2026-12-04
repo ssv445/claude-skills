@@ -1,11 +1,11 @@
-# Write Blog Skill (v5.0.0)
+# Write Blog Skill (v6.0.0)
 
-A Claude Code skill for writing complete, well-researched, human-sounding technical blog posts with **audience-first approach**, **persuasion frameworks**, **iterative humanization with multi-model AI-detection**, **curated internal + external links**, and **pre-gate agent review**.
+A Claude Code skill for writing complete, well-researched, human-sounding technical blog posts with **audience-first approach**, **persuasion frameworks**, **a humanize gate based on the `write` skill's AI fingerprints (no detector score)**, **curated internal + external links**, and **pre-gate agent review**.
 
 ## What's New in v5
 
-- **Iterative humanization loop** — runs `/humanizer` repeatedly, scored by `codex` and `agy` (Gemini-pinned) CLIs each pass; loops until avg AI-likelihood < 25 (max 3 passes). Scores are lint signals — Loss Detector has veto if humanization would strip technical precision.
-- **Per-repo `.write-blog.cfg`** — auto-detected on first run from `cfg-template.yaml`. Stores posts dir, frontmatter shape, URL pattern, sitemap path, link policy, humanize thresholds. One-time setup, reused forever.
+- **Humanize gate (v6)** — runs `/humanizer`, then the `write` skill's `scan.py` and a fingerprint check; `codex` or `agy` audits the final draft against `fingerprints.md` and returns quoted findings (no score, no rewrite). Max 3 passes; still failing surfaces to you with the scan output and open findings. Nothing invented: every added fact traces to the brief or a cited source. Loss Detector has veto if humanization would strip technical precision.
+- **Per-repo `.write-blog.cfg`** — auto-detected on first run from `cfg-template.yaml`. Stores posts dir, frontmatter shape, URL pattern, sitemap path, link policy, humanize `max_iterations` (old `target_score` / `band_*` keys are ignored). One-time setup, reused forever.
 - **Link curation with 3-way value grading** — Claude + Codex + Agy (Gemini-pinned) each score every external/internal link 0-10 in audience context. Hard caps: ≥1 and ≤10 external, ≥1 and ≤5 internal. T1 whitelist (MDN, RFC, etc.) auto-passes.
 - **Internal links from repo/site** — discovers related posts via filesystem scan + sitemap fetch, picks the highest-rated for topical authority.
 - **Pre-gate agent review** — every artifact bound for a user gate (research notes, outline, draft, rendered output) is first reviewed by a 3-subagent team that fixes consensus issues silently. User energy spent only on taste calls.
@@ -16,7 +16,7 @@ A Claude Code skill for writing complete, well-researched, human-sounding techni
 1. **Audience is REQUIRED** — Generic content helps no one
 2. **Persuasion through structure** — APP formula + Cialdini's principles
 3. **No raw AI output to user** — Pre-gate review on every artifact
-4. **Iterative humanization** — Loop until avg AI-likelihood < 25 (multi-model detect, lint-mode)
+4. **Humanize gate** — scan + fingerprint check + independent audit, max 3 passes, no scores
 5. **Curated links** — At least 1 internal + 1 external; all graded; hard caps respected
 6. **Human imagery only** — No sci-fi, no abstract AI art
 
@@ -49,12 +49,12 @@ From Brian Dean / Neil Patel:
 /write-blog "Migrating from WordPress" --audience "agency devs with client sites" --codebase ~/www/project
 ```
 
-## Workflow (v5)
+## Workflow (v6)
 
 ```
 Audience → Research + Site Profile → Outline + Expert Review → [GATE 1]
         → Draft (bare ref list) → Fact Check + Expert Review → [GATE 2]
-        → Link Curation (3-way grade, caps) → Iterative Humanize Loop (max 3, avg<25)
+        → Link Curation (3-way grade, caps) → Humanize Gate (max 3 passes)
         → Lint → Image → Write → Visual Test → Commit
 ```
 
@@ -62,13 +62,13 @@ Audience → Research + Site Profile → Outline + Expert Review → [GATE 1]
 1. **Outline Gate** — outline is reviewed by 3 expert personas first; user sees polished version.
 2. **Draft Gate** — draft passes adversarial fact check + expert "would share" gate first; user sees polished version.
 
-### Iterative Humanization
-Runs in a scored loop: `/humanizer` → 3-perspective filter (loss/gap/hallucination) → `codex` + `agy` (Gemini-pinned) rate AI-likelihood → repeat until avg < 25 or max 3 iterations. Cap reached → surfaces full score trace to user.
+### Humanize Gate
+`/humanizer` → 3-perspective filter (loss/gap/hallucination) → `write` scan + fingerprint check → `codex` / `agy` audit with quoted findings → repeat up to 3 passes. Still failing → surfaces the scan output and open findings to the user.
 
 ### External CLI Reviewers
 - `codex exec "<prompt>"` — independent OpenAI-model verifier
 - `agy --model "Gemini 3.8 Flash (High)" -p "<prompt>"` — independent Google-model verifier (replaces deprecated `gemini -p`)
-- Used for: AI-detection scoring, link value grading
+- Used for: independent fingerprint audit (humanize gate), link value grading
 - Failure modes: one fails → continue with the other; both fail → fallback paths defined per phase
 
 ## Structure Tips (Neil Patel)
