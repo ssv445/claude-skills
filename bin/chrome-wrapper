@@ -411,39 +411,26 @@ EOF
 # cost is that a clone falls behind on security patches until you rebuild it, so launch
 # says so on every start, and `list` marks it `stale`.
 #
-# A bundle predating the launch shim is still repaired here: it launches as your daily
-# Chrome, a wrong-browser bug rather than a patch level, and it happens once per identity.
-refresh_bundle_if_stale() {
-  local name="$1" dest live cur why=""
+# No exceptions: nothing rebuilds an identity unless the user asks (Shyam, 2026-12-05:
+# "dont rebuild anyone, without my request"). A bundle predating the launch shim is
+# reported too, not repaired. The CLI still launches it correctly: launch() falls back to
+# Chrome's binary with the identity's flags when chrome-real is missing. Only a Dock
+# click on such a bundle would open the daily profile, which is why the notice says so.
+report_stale_bundle() {
+  local name="$1" dest live cur
   dest="$(app_of "$name")"
   [[ -d "$dest" ]] || return 0
   live="$(plist_get "$CHROME_APP" CFBundleShortVersionString)"
   cur="$(plist_get "$dest" CFBundleShortVersionString)"
-  if [[ -n "$live" && "$cur" != "$live" && -x "$(real_bin "$name")" ]]; then
-    # stderr, not stdout: launch() is read via $(...) for the port.
+  # stderr, not stdout: launch() is read via $(...) for the port.
+  if [[ ! -x "$(real_bin "$name")" ]]; then
+    echo "chrome-wrapper: '$name' bundle predates the launch shim (a Dock click would open your daily profile)." >&2
+    echo "  Repair when you choose: chrome-wrapper stop $name && chrome-wrapper rebuild $name" >&2
+  elif [[ -n "$live" && "$cur" != "$live" ]]; then
     echo "chrome-wrapper: '$name' runs Chrome $cur, /Applications has $live (security fixes pending)." >&2
     echo "  Update when you choose: chrome-wrapper stop $name && chrome-wrapper rebuild $name" >&2
-    return 0
   fi
-  if [[ ! -x "$(real_bin "$name")" ]]; then why="bundle predates the launch shim"
-  else return 0; fi
-
-  # A rebuild that reproduces the SAME designated requirement is invisible to the
-  # Keychain, so it is safe to do unattended and the clone keeps getting patched on its
-  # own. A rebuild that CHANGES the requirement — an ad-hoc bundle from before this
-  # mechanism, or one signed by a certificate we no longer have — makes macOS ask a
-  # human for permission. Unattended that dialog is answered by nobody, Chrome loses the
-  # key, and the profile's cookies are dropped. So that case waits for a person.
-  #
-  # stderr, not stdout: launch() is read via $(...) for the port, and a stray line here
-  # would be captured as part of it.
-  if ! signature_is_pinned "$name" && [[ ! -t 0 || ! -t 1 ]]; then
-    echo "'$name' bundle is stale ($why) but re-signing it would need your keychain approval." >&2
-    echo "  Leaving it stale — rebuilding now would log this identity out. Run: chrome-wrapper rebuild $name" >&2
-    return 0
-  fi
-  echo "$why — refreshing '$name' bundle" >&2
-  build_bundle "$name"
+  return 0
 }
 
 launch() {
@@ -452,12 +439,12 @@ launch() {
   running "$port" && { echo "$port"; return 0; }
 
   mkdir -p "$ROOT/$name"
-  refresh_bundle_if_stale "$name"
+  report_stale_bundle "$name"
 
   # Go through LaunchServices — the same route a Dock click takes — so the CLI and the
   # Dock are one path, not two that can drift apart. It also avoids a kernel kill:
-  # exec'ing the binary directly in the seconds after its bundle was replaced (which
-  # refresh_bundle_if_stale may have just done) gets the process SIGKILLed on launch.
+  # exec'ing the binary directly in the seconds after its bundle was replaced (by a
+  # `rebuild` just before) gets the process SIGKILLed on launch.
   #
   # Falls back to Chrome's own binary if the bundle is missing or LaunchServices refuses:
   # an identity is its profile and its port, and both survive losing the bundle.
@@ -700,8 +687,8 @@ EOF
     ;;
 
   rebuild)
-    # The only way a clone picks up a Chrome update (launch no longer rebuilds on version
-    # drift, see refresh_bundle_if_stale). Also reapplies a changed icon, recovers an
+    # The only way a clone is ever rebuilt, and only on the user's request: nothing else
+    # rebuilds (see report_stale_bundle). Picks up a Chrome update, reapplies a changed icon, recovers an
     # identity whose icon generation failed, or picks up a label change. Composes the
     # same two steps `new` uses; adds no new mechanism.
     [[ -n "$name" ]] || die "usage: chrome-wrapper rebuild <name>"
