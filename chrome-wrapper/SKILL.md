@@ -18,7 +18,7 @@ description: Use when an agent needs the real internet through a logged-in brows
 
 ```bash
 PORT=$(chrome-wrapper-<identity> --port); S="job-$$"
-W=$(chrome-wrapper-<identity> --window "$S")                   # NEW minimized window, yours alone, session bound
+W=$(chrome-wrapper-<identity> --window "$S")                   # NEW minimized window, yours alone, session bound, pages see it as visible
 agent-browser --session "$S" --cdp "$PORT" open https://…      # navigates YOUR tab
 chrome-wrapper-<identity> --close-window "$W"                  # done: closes your window and every tab in it
 ```
@@ -27,7 +27,9 @@ chrome-wrapper-<identity> --close-window "$W"                  # done: closes yo
 
 **One tab, navigated.** Stay in your one tab and move with `open <url>` (read a link's `href`, then `open` it). Never `tab new` or `click --new-tab` — measured: from a minimized window the new tab lands in the user's window, outside what `--close-window` cleans up. Need two pages at once? Open a second `--window` with a second session.
 
-**Why minimized.** Agent windows stay out of the user's way. open, click, eval, snapshot and screenshot all work in a minimized window and leave it minimized. Binding a session activates its tab, which un-minimizes the window, so `--window "$S"` binds and then re-minimizes for you. Don't bind with `agent-browser … tab <id>` yourself, and don't switch tabs — both bring the window back on screen. Off-screen placement doesn't work: macOS clamps the window onto whatever display sits there.
+**Why minimized.** Agent windows stay out of the user's way. open, click, eval, snapshot and screenshot all work in a minimized window and leave it minimized. `--window "$S"` binds your session to the new tab quietly, without activating it. Never bind with `agent-browser … tab <id>` yourself, and never switch tabs: activating a tab un-minimizes the window, takes the user's keyboard focus away from their own app, and drops a stray blank tab into another window (measured: ~4.8s of stolen focus per bind). If `--window` warns `quiet bind failed`, it fell back to that bind: say so in your report. Off-screen placement doesn't work: macOS clamps the window onto whatever display sits there.
+
+**Why pages still see it as visible.** Minimized alone, a page reads `document.visibilityState` "hidden": timers drop to ~1/s, animation frames stop, and video never starts (measured on YouTube: 0s of playback in 10s). Instagram, YouTube and Google Ads stall that way. So `--window` also starts a small keeper process that holds Chrome's focus emulation on your tab: the page reads "visible" and `hasFocus()` true, and plays and loads at full speed (measured: 10s of playback in 10s, on YouTube and on Instagram Reels). It is page-side only; the user's keyboard focus stays in their own app. The keeper survives navigation and exits when you `--close-window`. If `--window` warns `continuing without focus emulation`, the window still works but pages see it as hidden — expect media and heavy apps to stall.
 
 **Always close it.** Run `--close-window` when you finish, including on failure — a leaked window is clutter the user has to clean up. `--close-window` only closes windows `--window` opened (tracked in `~/.chrome-wrapper/agent-windows`), so a wrong id cannot close the user's window.
 
