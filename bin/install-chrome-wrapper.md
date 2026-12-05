@@ -121,3 +121,7 @@ it does not launch).
   `chrome-wrapper signing-identity`: any bundle reported `NOT pinned` needs one
   `chrome-wrapper rebuild <name>` with the user at the terminal to answer the keychain
   prompt. `chrome-wrapper list` shows the same thing in its BUNDLE column.
+- Identities never update Chrome on their own. When `/Applications/Google Chrome` updates,
+  launch prints a notice and `list` shows the identity as `stale`. The user updates it when
+  they choose: `chrome-wrapper stop <name> && chrome-wrapper rebuild <name>`. An agent
+  never rebuilds: a rebuild re-signs the clone and can ask for the Keychain password.

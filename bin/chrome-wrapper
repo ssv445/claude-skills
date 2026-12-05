@@ -403,21 +403,29 @@ EOF
 }
 
 # Chrome auto-updates /Applications; a clone is a point-in-time copy that never hears
-# about it. Left alone it silently rots — which is how a browser holding live logins
-# ends up a major version behind on security patches. Refresh on drift instead.
-# Safe here and only here: the identity is provably stopped at this point.
+# about it. Clones are NOT refreshed on that drift: only on request, with
+# `chrome-wrapper rebuild <name>` (Shyam, 2026-12-05). A rebuild re-signs the clone with
+# the signing key in the login Keychain, and macOS asked for the password to use it. Run
+# from launch(), that dialog appeared whenever an agent started a stopped identity after
+# a Chrome update: it looked random and it blocked the agent until someone answered. The
+# cost is that a clone falls behind on security patches until you rebuild it, so launch
+# says so on every start, and `list` marks it `stale`.
 #
-# A bundle predating the launch shim is the same kind of drift — it looks fine and
-# launches as your daily Chrome — so it is repaired on the same pass rather than
-# waiting for a Chrome release to come along.
+# A bundle predating the launch shim is still repaired here: it launches as your daily
+# Chrome, a wrong-browser bug rather than a patch level, and it happens once per identity.
 refresh_bundle_if_stale() {
   local name="$1" dest live cur why=""
   dest="$(app_of "$name")"
   [[ -d "$dest" ]] || return 0
   live="$(plist_get "$CHROME_APP" CFBundleShortVersionString)"
   cur="$(plist_get "$dest" CFBundleShortVersionString)"
-  if   [[ ! -x "$(real_bin "$name")" ]];        then why="bundle predates the launch shim"
-  elif [[ -n "$live" && "$cur" != "$live" ]];   then why="chrome $cur → $live"
+  if [[ -n "$live" && "$cur" != "$live" && -x "$(real_bin "$name")" ]]; then
+    # stderr, not stdout: launch() is read via $(...) for the port.
+    echo "chrome-wrapper: '$name' runs Chrome $cur, /Applications has $live (security fixes pending)." >&2
+    echo "  Update when you choose: chrome-wrapper stop $name && chrome-wrapper rebuild $name" >&2
+    return 0
+  fi
+  if [[ ! -x "$(real_bin "$name")" ]]; then why="bundle predates the launch shim"
   else return 0; fi
 
   # A rebuild that reproduces the SAME designated requirement is invisible to the
@@ -692,9 +700,10 @@ EOF
     ;;
 
   rebuild)
-    # Bundles otherwise only rebuild on Chrome version drift, which leaves no way to
-    # reapply a changed icon, recover an identity whose icon generation failed, or pick
-    # up a label change. Composes the same two steps `new` uses; adds no new mechanism.
+    # The only way a clone picks up a Chrome update (launch no longer rebuilds on version
+    # drift, see refresh_bundle_if_stale). Also reapplies a changed icon, recovers an
+    # identity whose icon generation failed, or picks up a label change. Composes the
+    # same two steps `new` uses; adds no new mechanism.
     [[ -n "$name" ]] || die "usage: chrome-wrapper rebuild <name>"
     p="$(port_of "$name")"; [[ -n "$p" ]] || die "unknown identity '$name'"
     running "$p" && die "stop '$name' first — its bundle cannot be replaced while it runs"
