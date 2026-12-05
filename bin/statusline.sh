@@ -38,12 +38,23 @@ fi
 
 # One jq pass, tab-separated, null-safe. Missing values become "-", never "":
 # tab is IFS whitespace, so read would collapse an empty field and shift the rest.
-IFS=$'\t' read -r model dir pct cost duration_ms added removed \
+#
+# Context: since Claude Code v2.1.336, used_percentage counts against the AUTO-COMPACT
+# window (about 400K on a 1M model), not the full window, so a bare "66%" read as 660K of
+# 1M when it was 264K. The stdin JSON has no auto-compact window size, and deriving it
+# from the rounded % is off by several percent early in a session. So show exact tokens
+# against the full window (total_input_tokens / context_window_size) and label the % as
+# what it is: distance to auto-compact.
+IFS=$'\t' read -r model dir pct ctx cost duration_ms added removed \
     session_id run_ver q7_pct q7_reset < <(
   printf '%s' "$input" | jq -r '
+    def k: if . >= 1000000 then "\((. / 100000 | round) / 10)M" else "\(. / 1000 | round)K" end;
     [ (.model.display_name // "?"),
       (.workspace.current_dir // "-"),
       ((.context_window.used_percentage // 0) | floor),
+      (.context_window as $c
+        | if ($c.total_input_tokens | type) == "number" and ($c.context_window_size | type) == "number"
+          then "\($c.total_input_tokens | k)/\($c.context_window_size | k)" else "-" end),
       (.cost.total_cost_usd // 0),
       (.cost.total_duration_ms // 0),
       (.cost.total_lines_added // 0),
@@ -119,7 +130,9 @@ bar=""
 
 cost_fmt=$(printf '$%.2f' "$cost")
 duration_sec=$((duration_ms / 1000))
-line2="${bar_color}${bar}${NC} ${pct}% | ${YELLOW}${cost_fmt}${NC} | ${DIM}$((duration_sec/60))m $((duration_sec%60))s${NC}"
+ctx_fmt="${pct}% to compact"
+[ "$ctx" != "-" ] && ctx_fmt="${ctx} · ${ctx_fmt}"
+line2="${bar_color}${bar}${NC} ${ctx_fmt} | ${YELLOW}${cost_fmt}${NC} | ${DIM}$((duration_sec/60))m $((duration_sec%60))s${NC}"
 if [ "${added:-0}" -gt 0 ] || [ "${removed:-0}" -gt 0 ]; then
   line2="${line2} | ${GREEN}+${added}${NC}/${RED}-${removed}${NC}"
 fi
