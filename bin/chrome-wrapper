@@ -540,7 +540,8 @@ async function keeper({ wsUrl, tab }) {
 const winOf = async (targetId) => (await cdp('Browser.getWindowForTarget', { targetId })).windowId;
 try {
   if (op === 'create') {
-    const { targetId } = await cdp('Target.createTarget', { url: 'about:blank', newWindow: true, windowState: 'minimized' });
+    // The #fragment is a one-off marker, so `window` can prove its session landed on this tab.
+    const { targetId } = await cdp('Target.createTarget', { url: `about:blank#${process.env.CW_MARK || ''}`, newWindow: true, background: true, windowState: 'minimized' });
     writeFileSync(reg, [...lines, `${name} ${await winOf(targetId)}`].join('\n') + '\n');
     console.log(targetId);
   } else if (op === 'minimize') {
@@ -776,22 +777,41 @@ EOF
     #
     # Minimized, so agent windows stay out of the user's way. Measured: open, click,
     # eval, screenshot and click --new-tab all work in a minimized window and leave it
-    # minimized. Binding a session (`tab <id>`) activates the tab, which un-minimizes it —
-    # so when given a session, bind it here and minimize again. Off-screen is no
-    # alternative: macOS clamps the window onto whichever display sits there.
+    # minimized. Off-screen is no alternative: macOS clamps the window onto whichever
+    # display sits there.
     #
     # Minimized alone makes pages see a hidden, throttled tab (Instagram, YouTube and
     # Keyword Planner stall), so a keeper holds focus emulation on it: see window_cdp.
     # A keeper that fails to start is a warning, not an error — the window still works.
+    #
+    # Binding the session WITHOUT `agent-browser tab <id>`. That command activates the tab
+    # (Target.activateTarget, no off switch): it un-minimizes the window, takes macOS focus
+    # from the user's app, and its fresh daemon drops a stray about:blank tab into the
+    # identity's last-focused window — possibly the user's own. Measured 2026-12-05, twice:
+    # ~4.8s of stolen focus + 1 stray tab per bind. Instead, pre-write the session's
+    # ~/.agent-browser/<session>.target — the record agent-browser itself keeps to return a
+    # session to its tab after a daemon restart — so the first command adopts our tab
+    # quietly: 0ms stolen, 0 stray tabs, window stays minimized. That file is agent-browser
+    # internals, so prove it worked (the tab's URL carries a one-off marker) and fall back
+    # to the old bind, loudly, if it didn't.
     [[ -n "$name" ]] || die "usage: chrome-wrapper window <name> [session]"
     port="$(launch "$name")"
-    tab="$(window_cdp create "$port" "$name")" || exit 1
-    if [[ -n "${3:-}" ]]; then
-      agent-browser --session "$3" --cdp "$port" --pin-tab tab "$tab" >/dev/null \
-        || die "opened window $tab but could not bind session '$3' to it"
-      window_cdp minimize "$port" "$name" "$tab" || exit 1
-    fi
+    mark="cw-$(uuidgen)"
+    tab="$(CW_MARK="$mark" window_cdp create "$port" "$name")" || exit 1
     window_cdp keep "$port" "$name" "$tab" || echo "chrome-wrapper: warning: continuing without focus emulation" >&2
+    if [[ -n "${3:-}" ]]; then
+      sess="$3"; bound=""
+      if [[ "$sess" =~ ^[A-Za-z0-9._-]+$ && -d "$HOME/.agent-browser" ]]; then
+        printf '{"targetId":"%s","url":"about:blank#%s","pinned":true}\n' "$tab" "$mark" > "$HOME/.agent-browser/$sess.target"
+        [[ "$(agent-browser --session "$sess" --cdp "$port" --pin-tab get url 2>/dev/null)" == *"$mark"* ]] && bound=1
+      fi
+      if [[ -z "$bound" ]]; then
+        echo "chrome-wrapper: warning: quiet bind failed for session '$sess'; binding with 'tab' (takes focus briefly)" >&2
+        agent-browser --session "$sess" --cdp "$port" --pin-tab tab "$tab" >/dev/null \
+          || die "opened window $tab but could not bind session '$sess' to it"
+        window_cdp minimize "$port" "$name" "$tab" || exit 1
+      fi
+    fi
     echo "$tab"
     ;;
 
