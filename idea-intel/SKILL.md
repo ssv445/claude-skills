@@ -64,6 +64,6 @@ Then verify the numbers the verdict rests on yourself (for example, re-fetch the
 | Reading a Google Trends peak as growth | Compare yearly averages |
 | Reading Keyword Planner "+900%" as growth | Low-volume band artefacts; ignore changes on tiny bands |
 | Counting Meta Ad Library keyword hits as advertisers | Searches like "UTM" match ad URLs; check the advertiser is in the niche |
-| Keyword Planner location picker shows an empty pane, or the account chooser ignores clicks | Flaky in the minimized agent window (it worked in 1 of 3 runs). Reload once, then report it as a gap. Never un-minimize the window. Lasting fix: the Google Ads API — ask the user before setting it up |
+| Keyword Planner location picker shows an empty pane, or the account chooser ignores clicks | Was flaky in the minimized agent window (it worked in 1 of 3 runs). Likely cause: the page saw the window as hidden, which `--window` now fixes with focus emulation (2026-12-05, not yet re-tested on Keyword Planner). If it still happens: reload once, then report it as a gap. Never un-minimize the window. Lasting fix: the Google Ads API — ask the user before setting it up |
 | Keyword Planner auto-creates draft plans | Report them so the user can delete them |
 | Reddit marked "blocked" or "not found" | WebFetch is blocked; the shyambot browser works. Never brief the market agent as "WebFetch only" |

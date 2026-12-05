@@ -486,9 +486,18 @@ browser_pid() {
 }
 
 # Raw CDP for the agent-window commands: agent-browser has no window command. Ops:
-# create (prints the new window's tab id), minimize <tab>, close <tab>. Windows `create`
-# opened are listed one "<identity> <windowId>" per line in $ROOT/agent-windows, and close
-# refuses anything not listed, so a wrong tab id cannot close the user's window.
+# create (prints the new window's tab id), minimize <tab>, keep <tab>, close <tab>. Windows
+# `create` opened are listed one "<identity> <windowId>" per line in $ROOT/agent-windows,
+# and close refuses anything not listed, so a wrong tab id cannot close the user's window.
+#
+# keep: start a detached keeper that holds Emulation.setFocusEmulationEnabled on the tab for
+# the window's life. A minimized window otherwise reports document.visibilityState
+# "hidden": Chrome throttles timers to ~1/s, stops requestAnimationFrame, and video never
+# starts. Measured 2026-12-05 on YouTube: 0s of playback in 10s without it, 9.96s with it,
+# and the page reads "visible" + hasFocus() true. It is page-side only: macOS focus stays
+# in the user's app. Emulation lives as long as the CDP session that set it, and
+# agent-browser has no such command, hence a process of its own. It survives navigation and
+# exits when the tab closes or the browser quits.
 window_cdp() {
   CW_OP="$1" CW_PORT="$2" CW_NAME="$3" CW_TAB="${4:-}" CW_REG="$ROOT/agent-windows" \
     node --input-type=module - <<'JS'
@@ -504,6 +513,30 @@ const cdp = (method, params = {}) => new Promise((ok, bad) => {
   ws.send(JSON.stringify({ id, method, params }));
 });
 const lines = existsSync(reg) ? readFileSync(reg, 'utf8').split('\n').filter(Boolean) : [];
+// The keeper's body. Shipped to a detached node via its source text (Function#toString),
+// so it must stay self-contained: no references to anything outside this function.
+async function keeper({ wsUrl, tab }) {
+  const ws = new WebSocket(wsUrl);
+  await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = bad; });
+  let seq = 0, session = null; const waiting = new Map();
+  const bye = () => process.exit(0);
+  ws.onclose = bye; ws.onerror = bye;
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.method === 'Target.targetDestroyed' && m.params.targetId === tab) bye();
+    if (m.method === 'Target.detachedFromTarget' && m.params.sessionId === session) bye();
+    waiting.get(m.id)?.(m);
+  };
+  const cdp = (method, params = {}, sessionId) => new Promise((ok, bad) => {
+    const id = ++seq; waiting.set(id, (m) => m.error ? bad(new Error(`${method}: ${m.error.message}`)) : ok(m.result));
+    ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+  });
+  await cdp('Target.setDiscoverTargets', { discover: true });
+  ({ sessionId: session } = await cdp('Target.attachToTarget', { targetId: tab, flatten: true }));
+  await cdp('Emulation.setFocusEmulationEnabled', { enabled: true }, session);
+  console.log('ready');
+  setTimeout(bye, 24 * 3600e3); // backstop: never outlive a day, whatever happens
+}
 const winOf = async (targetId) => (await cdp('Browser.getWindowForTarget', { targetId })).windowId;
 try {
   if (op === 'create') {
@@ -512,6 +545,19 @@ try {
     console.log(targetId);
   } else if (op === 'minimize') {
     await cdp('Browser.setWindowBounds', { windowId: await winOf(tab), bounds: { windowState: 'minimized' } });
+  } else if (op === 'keep') {
+    const { spawn } = await import('node:child_process');
+    // detached = its own session, so it outlives this script and the agent's shell.
+    const child = spawn(process.execPath, ['--input-type=module', '-e',
+      `(${keeper})(${JSON.stringify({ wsUrl: v.webSocketDebuggerUrl, tab })})`],
+      { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const ready = await new Promise((ok) => {
+      const t = setTimeout(() => ok(false), 5000);
+      child.stdout.on('data', (d) => { if (String(d).includes('ready')) { clearTimeout(t); ok(true); } });
+      child.on('exit', () => { clearTimeout(t); ok(false); });
+    });
+    child.stdout.destroy(); child.unref();
+    if (!ready) throw new Error('focus keeper did not start: the window works, but pages see it as hidden');
   } else {
     const win = await winOf(tab);
     const entry = `${name} ${win}`;
@@ -733,6 +779,10 @@ EOF
     # minimized. Binding a session (`tab <id>`) activates the tab, which un-minimizes it —
     # so when given a session, bind it here and minimize again. Off-screen is no
     # alternative: macOS clamps the window onto whichever display sits there.
+    #
+    # Minimized alone makes pages see a hidden, throttled tab (Instagram, YouTube and
+    # Keyword Planner stall), so a keeper holds focus emulation on it: see window_cdp.
+    # A keeper that fails to start is a warning, not an error — the window still works.
     [[ -n "$name" ]] || die "usage: chrome-wrapper window <name> [session]"
     port="$(launch "$name")"
     tab="$(window_cdp create "$port" "$name")" || exit 1
@@ -741,6 +791,7 @@ EOF
         || die "opened window $tab but could not bind session '$3' to it"
       window_cdp minimize "$port" "$name" "$tab" || exit 1
     fi
+    window_cdp keep "$port" "$name" "$tab" || echo "chrome-wrapper: warning: continuing without focus emulation" >&2
     echo "$tab"
     ;;
 
