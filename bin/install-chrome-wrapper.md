@@ -113,7 +113,7 @@ it does not launch).
   `chrome-wrapper-<name> --raise --window "$W"`, tell them, and wait; once they clear it,
   `chrome-wrapper-<name> --minimize --window "$W"` and carry on. Never solve or bypass it.
   `--raise <url-substring>` targets by URL instead, and bare `--raise` finds known
-  human-check pages in agent windows (exit 1 if none). Several matching windows → it refuses.
+  human-check pages in agent windows (exit 1 if none). Several matching tabs → it refuses.
 - **Flags need their `--`.** `chrome-wrapper-<name>` refuses an unknown flag and any bare word
   with no dot and no scheme (`raise`, `localhost`): write `--raise`, `http://localhost`.
   `bin/chrome-wrapper.test.sh <name>` checks this without touching a tab.

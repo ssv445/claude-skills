@@ -25,7 +25,7 @@
 #                                                     human check (CAPTCHA, "verify it's you"): restore
 #                                                     that page's window, activate its tab, bring the app
 #                                                     to the front. No selector = known human-check URLs
-#                                                     in agent windows. Several windows = refuses
+#                                                     in agent windows. Several tabs = refuses
 #   chrome-wrapper minimize <name> <url-substring>|--window <tab-id>
 #                                                     put it back once the check is cleared
 #   chrome-wrapper system-profiles                    your DAILY Chrome's profiles (read-only)
@@ -575,10 +575,13 @@ try {
       // One check is often several targets: a google.com/sorry page plus its reCAPTCHA anchor
       // and bframe iframes, which stay separate when tabOf cannot trace them to their tab. So
       // count windows, not targets, keeping the tab (page target) where a window has one.
+      // Two different tabs in one window still count as two: raising would have to guess.
       const byWin = new Map();
       for (const x of found) {
         const w = String(await winOf(x.targetId).catch(() => null));
-        if (w !== 'null' && (!byWin.has(w) || (byWin.get(w).type !== 'page' && x.type === 'page'))) byWin.set(w, x);
+        if (w === 'null') continue;
+        if (!byWin.has(w)) byWin.set(w, []);
+        if (!byWin.get(w).some((y) => y.targetId === x.targetId)) byWin.get(w).push(x);
       }
       if (!process.env.CW_MATCH) {
         // The built-in patterns also match the invisible reCAPTCHA and Turnstile frames that
@@ -587,13 +590,19 @@ try {
         const mine = new Set(lines.filter((l) => l.startsWith(`${name} `)).map((l) => l.slice(name.length + 1)));
         for (const w of [...byWin.keys()]) if (!mine.has(w)) byWin.delete(w);
       }
-      found = [...byWin.values()];
+      // Per window: its matching tabs, or, when only untraced iframes matched, one of those.
+      found = [...byWin.values()].flatMap((xs) => {
+        const pages = xs.filter((x) => x.type === 'page');
+        return pages.length ? pages : [xs[0]];
+      });
       if (!found.length) throw new Error(process.env.CW_MATCH
         ? `no page in '${name}' whose url contains "${process.env.CW_MATCH}"`
         : `no human-check page in an agent window of '${name}' (looked for: ${HUMAN_CHECK.join(', ')}). Pass a url substring or --window <tab-id>.`);
       // More than one tab means the selector could be someone else's: never guess.
-      if (found.length > 1) throw new Error(`${found.length} windows in '${name}' match; refusing to guess. Use --window <tab-id>:\n`
-        + found.map((x) => `  ${x.targetId} ${x.url.slice(0, 100)}`).join('\n'));
+      if (found.length > 1) throw new Error(`${found.length} tabs in '${name}' match; refusing to guess. Use --window <tab-id>:\n`
+        + found.map((x) => x.type === 'page'
+          ? `  ${x.targetId} ${x.url.slice(0, 100)}`
+          : `  (a frame whose tab could not be traced; not a --window id) ${x.url.slice(0, 100)}`).join('\n'));
       t = found[0];
     }
     const windowId = await winOf(t.targetId);
