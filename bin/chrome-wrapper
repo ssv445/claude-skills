@@ -644,7 +644,7 @@ usage() {
   # drifts the moment the header does — it had already started printing `set -euo
   # pipefail` as if it were help text.
   sed -n '2,${/^#/!q; s/^# \{0,1\}//p;}' "$0"
-  exit 1
+  exit 0   # only ever called for an explicit -h/--help/help: asking for help is not an error
 }
 
 mkdir -p "$ROOT" "$ICONS"; touch "$PORTS" "$LABELS"
@@ -666,10 +666,12 @@ if [[ "$self" == chrome-wrapper-* ]]; then
     # there drives someone else's tab. Measured 2026-12-06: `chrome-wrapper-shyambot raise`
     # sent a tab of Shyam's from a GA4 report to https://raise/. So refuse anything that is
     # not plainly a url: a flag we don't know, or a bare word with no dot and no scheme.
-    -*) die "chrome-wrapper-$name: unknown flag '$1' — try: chrome-wrapper --help" ;;
+    # Bare `localhost` or a dotless intranet host is refused too: write http://localhost.
+    -h|--help) usage ;;
+    -*) die "chrome-wrapper-$name: unknown flag '$1' — try: chrome-wrapper-$name --help" ;;
     *)
       if [[ -n "${1:-}" && "$1" != *.* && "$1" != *:* ]]; then
-        die "chrome-wrapper-$name: unknown command '$1', did you mean --$1? (a url needs a dot or a scheme)"
+        die "chrome-wrapper-$name: unknown command '$1', did you mean --$1? (a url needs a dot or a scheme, e.g. http://localhost)"
       fi
       set -- open "$name" ${1:+"$1"} ;;
   esac

@@ -43,6 +43,8 @@ chrome-wrapper-<identity> --minimize --window "$W"  # put it back, then continue
 
 `--raise`/`--minimize` also take a url substring (`--raise google.com/sorry`) instead of `--window`. Bare `--raise` looks for known human-check URLs (google.com/sorry, /challenge, recaptcha, hcaptcha, including CAPTCHA iframes) in agent windows only, and exits 1 if none is open. Both refuse when matches span more than one window. Prefer `--window "$W"`: a substring can match another agent's tab or the user's own. `--minimize` always needs a selector, because once the check clears the URL has usually moved on.
 
+**Flags need their `--`.** `chrome-wrapper-<identity> <url>` navigates whatever tab the default agent-browser session adopts, usually the user's. So the per-identity command refuses an unknown flag, and any bare word with no dot and no scheme (`raise`, `stop`, `localhost`), with "did you mean --raise?". Write `http://localhost`, not `localhost`.
+
 **Why `--pin-tab`.** Without it, a session whose tab disappears silently falls back to another tab — someone else's — and keeps driving it. With it, the next command fails loudly with `tab_gone`.
 
 **Why a unique `--session`.** `--cdp` attaches; it does not launch. A fresh session adopts the *first* page target in the list — measured: an old tab of the user's, not the focused one and not a new one. Every agent on the default session steers that same tab.

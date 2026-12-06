@@ -113,7 +113,10 @@ it does not launch).
   `chrome-wrapper-<name> --raise --window "$W"`, tell them, and wait; once they clear it,
   `chrome-wrapper-<name> --minimize --window "$W"` and carry on. Never solve or bypass it.
   `--raise <url-substring>` targets by URL instead, and bare `--raise` finds known
-  human-check pages in agent windows (exit 1 if none). Several matches → it refuses.
+  human-check pages in agent windows (exit 1 if none). Several matching windows → it refuses.
+- **Flags need their `--`.** `chrome-wrapper-<name>` refuses an unknown flag and any bare word
+  with no dot and no scheme (`raise`, `localhost`): write `--raise`, `http://localhost`.
+  `bin/chrome-wrapper.test.sh <name>` checks this without touching a tab.
 - A wrong identity shows up as a logged-out browser. That is a signal to stop and ask —
   never to silently fall back to another identity or another browser.
 - One account lives in exactly one identity. If you find the same account signed into two,
