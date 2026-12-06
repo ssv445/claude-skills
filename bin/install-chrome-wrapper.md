@@ -109,6 +109,11 @@ it does not launch).
   window with your session bound (`--pin-tab`), and keeps pages seeing it as visible and
   focused (focus emulation, page-side only), so media and heavy apps don't stall; stay in that one tab, navigate with `open`,
   and finish with `chrome-wrapper-<name> --close-window "$W"`. Never reuse a window you did not open.
+- **A human check (CAPTCHA, "verify it's you") is for the user.** Bring it to them with
+  `chrome-wrapper-<name> --raise --window "$W"`, tell them, and wait; once they clear it,
+  `chrome-wrapper-<name> --minimize --window "$W"` and carry on. Never solve or bypass it.
+  `--raise <url-substring>` targets by URL instead, and bare `--raise` finds known
+  human-check pages (exit 1 if none).
 - A wrong identity shows up as a logged-out browser. That is a signal to stop and ask —
   never to silently fall back to another identity or another browser.
 - One account lives in exactly one identity. If you find the same account signed into two,

@@ -33,6 +33,16 @@ chrome-wrapper-<identity> --close-window "$W"                  # done: closes yo
 
 **Always close it.** Run `--close-window` when you finish, including on failure — a leaked window is clutter the user has to clean up. `--close-window` only closes windows `--window` opened (tracked in `~/.chrome-wrapper/agent-windows`), so a wrong id cannot close the user's window.
 
+**A human check is the one time your window comes to the front.** A CAPTCHA, "verify it's you", "unusual traffic" or passkey prompt needs the user, so put it in front of them, tell them (site + identity), and wait. Never solve, bypass or reload around it:
+
+```bash
+chrome-wrapper-<identity> --raise --window "$W"     # restore your window, activate your tab, bring the app to the front
+# ...user clears the check...
+chrome-wrapper-<identity> --minimize --window "$W"  # put it back, then continue
+```
+
+`--raise`/`--minimize` also take a url substring (`--raise google.com/sorry`) instead of `--window`; with neither, `--raise` looks for known human-check URLs (google.com/sorry, /challenge, recaptcha, hcaptcha, including CAPTCHA iframes) and exits 1 if none is open. Prefer `--window "$W"`: a substring or the default search can match another agent's tab. After the check clears, the URL usually changes, so only `--window` reliably finds the window again.
+
 **Why `--pin-tab`.** Without it, a session whose tab disappears silently falls back to another tab — someone else's — and keeps driving it. With it, the next command fails loudly with `tab_gone`.
 
 **Why a unique `--session`.** `--cdp` attaches; it does not launch. A fresh session adopts the *first* page target in the list — measured: an old tab of the user's, not the focused one and not a new one. Every agent on the default session steers that same tab.
