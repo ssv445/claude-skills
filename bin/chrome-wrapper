@@ -21,10 +21,17 @@
 #   chrome-wrapper window <name> [session]            open an agent's own minimized window and bind
 #                                                     the agent-browser session to it; prints its tab id
 #   chrome-wrapper close-window <name> <tab-id>       close that window (only ones `window` opened)
+#   chrome-wrapper raise <name> [<url-substring>|--window <tab-id>]
+#                                                     human check (CAPTCHA, "verify it's you"): restore
+#                                                     that page's window, activate its tab, bring the app
+#                                                     to the front. No selector = known human-check URLs
+#   chrome-wrapper minimize <name> [<url-substring>|--window <tab-id>]
+#                                                     put it back once the check is cleared
 #   chrome-wrapper system-profiles                    your DAILY Chrome's profiles (read-only)
 #
 # Each identity also gets a command of its own, so agents have one memorable word:
 #   chrome-wrapper-ecomitram [url] | --port | --stop | --window [session] | --close-window <tab-id>
+#                            | --raise [<url-substring>|--window <tab-id>] | --minimize [same]
 #
 # Clicking the app in the Dock, Spotlight or Cmd+Tab is the same as `open`: the bundle
 # runs a shim that applies the identity's flags, so a click can never start a bare Chrome
@@ -541,6 +548,46 @@ try {
     console.log(targetId);
   } else if (op === 'minimize') {
     await cdp('Browser.setWindowBounds', { windowId: await winOf(tab), bounds: { windowState: 'minimized' } });
+  } else if (op === 'raise' || op === 'lower') {
+    // raise: a page wants a human (CAPTCHA, "verify it's you"), so restore its window and
+    // activate its tab; the caller then brings the app to the front. lower: minimize it
+    // again once the human is done. Selector: CW_TAB (a tab id from `window`), else
+    // CW_MATCH (a url substring), else the known human-check URLs below. A CAPTCHA widget
+    // is usually a cross-origin iframe, which is its own target, so iframes match too and
+    // resolve to the tab that holds them.
+    const HUMAN_CHECK = ['google.com/sorry', '/challenge', 'recaptcha', 'hcaptcha'];
+    const { targetInfos } = await cdp('Target.getTargets');
+    const byId = new Map(targetInfos.map((t) => [t.targetId, t]));
+    // An out-of-process iframe names its parent frame; a tab's main frame id is its target
+    // id, so walking parentFrameId up reaches the tab. A parent that is an in-process frame
+    // is not a target, and the walk stops there: fall back to the iframe itself, which
+    // Browser.getWindowForTarget accepts as well.
+    const tabOf = (t) => { for (let c = t, i = 0; c && i < 32; c = byId.get(c.parentFrameId), i++) if (c.type === 'page') return c; return t; };
+    let hits;
+    if (tab) {
+      const t = byId.get(tab);
+      if (!t || t.type !== 'page') throw new Error(`no tab ${tab} in '${name}' (closed, or not a tab id from --window)`);
+      hits = [t];
+    } else {
+      const needles = process.env.CW_MATCH ? [process.env.CW_MATCH] : HUMAN_CHECK;
+      hits = targetInfos.filter((t) => (t.type === 'page' || t.type === 'iframe') && needles.some((n) => t.url.includes(n))).map(tabOf);
+      if (!hits.length) throw new Error(process.env.CW_MATCH
+        ? `no page in '${name}' whose url contains "${process.env.CW_MATCH}"`
+        : `no human-check page in '${name}' (looked for: ${HUMAN_CHECK.join(', ')}). Pass a url substring or --window <tab-id>.`);
+    }
+    const state = op === 'raise' ? 'normal' : 'minimized';
+    const done = new Set();
+    for (const t of hits) {
+      if (done.has(t.targetId)) continue; done.add(t.targetId);
+      const windowId = await winOf(t.targetId);
+      await cdp('Browser.setWindowBounds', { windowId, bounds: { windowState: state } });
+      if (op === 'raise' && t.type === 'page') await cdp('Target.activateTarget', { targetId: t.targetId });
+      // No read-back through Browser.getWindowBounds: on macOS it reports "maximized" for a
+      // window filling the screen whatever its state. Measured 2026-12-06, Chrome 156: the
+      // window left and rejoined the screen (CGWindowList on-screen count 1 -> 2 -> 1) while
+      // CDP said "maximized" at every step.
+      console.log(`${op === 'raise' ? 'raised' : 'minimized'} window ${windowId} tab ${t.targetId} ${t.url.slice(0, 100)}`);
+    }
   } else if (op === 'keep') {
     const { spawn } = await import('node:child_process');
     // detached = its own session, so it outlives this script and the agent's shell.
@@ -592,6 +639,7 @@ if [[ "$self" == chrome-wrapper-* ]]; then
     --stop) set -- stop "$name" ;;
     --window)       set -- window "$name" "${2:-}" ;;
     --close-window) set -- close-window "$name" "${2:-}" ;;
+    --raise|--minimize) op="${1#--}"; shift; set -- "$op" "$name" "$@" ;;
     *)      set -- open "$name" ${1:+"$1"} ;;
   esac
 fi
@@ -815,6 +863,31 @@ EOF
     [[ -n "$name" && -n "${3:-}" ]] || die "usage: chrome-wrapper close-window <name> <tab-id>"
     port="$(port_of "$name")"; running "$port" || die "'$name' is not running"
     window_cdp close "$port" "$name" "$3"
+    ;;
+
+  raise|minimize)
+    # The one deliberate focus steal (~/.claude/docs/browser.md, "human check"): an agent's
+    # window is minimized and out of the user's way until a page needs a person to clear a
+    # CAPTCHA or a "verify it's you" prompt. `raise` puts that window in front of them;
+    # `minimize` puts it back afterwards. Restoring the window and activating the tab only
+    # moves it inside Chrome, so `open -b` then brings the identity's app above the user's.
+    # The focus keeper `window` started is untouched: it holds page-side focus either way.
+    [[ -n "$name" ]] || die "usage: chrome-wrapper $cmd <name> [<url-substring>|--window <tab-id>]"
+    port="$(port_of "$name")"; [[ -n "$port" ]] || die "unknown identity '$name'"
+    running "$port" || die "'$name' is not running"
+    sel_tab=""; sel_url=""
+    if [[ "${3:-}" == "--window" ]]; then
+      sel_tab="${4:-}"; [[ -n "$sel_tab" ]] || die "usage: chrome-wrapper $cmd <name> --window <tab-id>"
+    else
+      sel_url="${3:-}"
+    fi
+    op=lower; [[ "$cmd" == raise ]] && op=raise
+    CW_MATCH="$sel_url" window_cdp "$op" "$port" "$name" "$sel_tab" || exit 1
+    if [[ "$cmd" == raise ]]; then
+      open -b "$(bundle_id "$name")" 2>/dev/null \
+        && echo "brought chrome-wrapper-$name to the front" \
+        || echo "chrome-wrapper: warning: window restored, but 'open -b $(bundle_id "$name")' failed; the app may sit behind others" >&2
+    fi
     ;;
 
   system-profiles)
