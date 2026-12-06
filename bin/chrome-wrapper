@@ -655,7 +655,17 @@ if [[ "$self" == chrome-wrapper-* ]]; then
     --window)       set -- window "$name" "${2:-}" ;;
     --close-window) set -- close-window "$name" "${2:-}" ;;
     --raise|--minimize) op="${1#--}"; shift; set -- "$op" "$name" "$@" ;;
-    *)      set -- open "$name" ${1:+"$1"} ;;
+    # Anything else is a url for `open`, which navigates whatever tab agent-browser's default
+    # session adopts: the first page target, usually the user's own. A mistyped flag landing
+    # there drives someone else's tab. Measured 2026-12-06: `chrome-wrapper-shyambot raise`
+    # sent a tab of Shyam's from a GA4 report to https://raise/. So refuse anything that is
+    # not plainly a url: a flag we don't know, or a bare word with no dot and no scheme.
+    -*) die "chrome-wrapper-$name: unknown flag '$1' — try: chrome-wrapper --help" ;;
+    *)
+      if [[ -n "${1:-}" && "$1" != *.* && "$1" != *:* ]]; then
+        die "chrome-wrapper-$name: unknown command '$1', did you mean --$1? (a url needs a dot or a scheme)"
+      fi
+      set -- open "$name" ${1:+"$1"} ;;
   esac
 fi
 
