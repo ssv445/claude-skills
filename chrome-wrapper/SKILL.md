@@ -41,7 +41,7 @@ chrome-wrapper-<identity> --raise --window "$W"     # restore your window, activ
 chrome-wrapper-<identity> --minimize --window "$W"  # put it back, then continue
 ```
 
-`--raise`/`--minimize` also take a url substring (`--raise google.com/sorry`) instead of `--window`. Bare `--raise` looks for known human-check URLs (google.com/sorry, /challenge, recaptcha, hcaptcha, including CAPTCHA iframes) in agent windows only, and exits 1 if none is open. Both refuse when more than one tab matches. Prefer `--window "$W"`: a substring can match another agent's tab or the user's own. `--minimize` always needs a selector, because once the check clears the URL has usually moved on.
+`--raise`/`--minimize` also take a url substring (`--raise google.com/sorry`) instead of `--window`. Bare `--raise` looks for known human-check URLs (google.com/sorry, /challenge, recaptcha, hcaptcha, including CAPTCHA iframes) in agent windows only, and exits 1 if none is open. Both refuse when matches span more than one window. Prefer `--window "$W"`: a substring can match another agent's tab or the user's own. `--minimize` always needs a selector, because once the check clears the URL has usually moved on.
 
 **Why `--pin-tab`.** Without it, a session whose tab disappears silently falls back to another tab — someone else's — and keeps driving it. With it, the next command fails loudly with `tab_gone`.
 

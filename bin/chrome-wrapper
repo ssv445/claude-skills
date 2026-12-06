@@ -25,7 +25,7 @@
 #                                                     human check (CAPTCHA, "verify it's you"): restore
 #                                                     that page's window, activate its tab, bring the app
 #                                                     to the front. No selector = known human-check URLs
-#                                                     in agent windows. Several matches = refuses
+#                                                     in agent windows. Several windows = refuses
 #   chrome-wrapper minimize <name> <url-substring>|--window <tab-id>
 #                                                     put it back once the check is cleared
 #   chrome-wrapper system-profiles                    your DAILY Chrome's profiles (read-only)
@@ -572,21 +572,27 @@ try {
     } else {
       const needles = process.env.CW_MATCH ? [process.env.CW_MATCH] : HUMAN_CHECK;
       let found = targetInfos.filter((x) => (x.type === 'page' || x.type === 'iframe') && needles.some((n) => x.url.includes(n))).map(tabOf);
-      found = [...new Map(found.map((x) => [x.targetId, x])).values()];
+      // One check is often several targets: a google.com/sorry page plus its reCAPTCHA anchor
+      // and bframe iframes, which stay separate when tabOf cannot trace them to their tab. So
+      // count windows, not targets, keeping the tab (page target) where a window has one.
+      const byWin = new Map();
+      for (const x of found) {
+        const w = String(await winOf(x.targetId).catch(() => null));
+        if (w !== 'null' && (!byWin.has(w) || (byWin.get(w).type !== 'page' && x.type === 'page'))) byWin.set(w, x);
+      }
       if (!process.env.CW_MATCH) {
         // The built-in patterns also match the invisible reCAPTCHA and Turnstile frames that
         // many ordinary pages load, so the default search looks only in windows `window`
         // opened, never in the user's own.
         const mine = new Set(lines.filter((l) => l.startsWith(`${name} `)).map((l) => l.slice(name.length + 1)));
-        const kept = [];
-        for (const x of found) if (mine.has(String(await winOf(x.targetId).catch(() => null)))) kept.push(x);
-        found = kept;
+        for (const w of [...byWin.keys()]) if (!mine.has(w)) byWin.delete(w);
       }
+      found = [...byWin.values()];
       if (!found.length) throw new Error(process.env.CW_MATCH
         ? `no page in '${name}' whose url contains "${process.env.CW_MATCH}"`
         : `no human-check page in an agent window of '${name}' (looked for: ${HUMAN_CHECK.join(', ')}). Pass a url substring or --window <tab-id>.`);
       // More than one tab means the selector could be someone else's: never guess.
-      if (found.length > 1) throw new Error(`${found.length} tabs in '${name}' match; refusing to guess. Use --window <tab-id>:\n`
+      if (found.length > 1) throw new Error(`${found.length} windows in '${name}' match; refusing to guess. Use --window <tab-id>:\n`
         + found.map((x) => `  ${x.targetId} ${x.url.slice(0, 100)}`).join('\n'));
       t = found[0];
     }
