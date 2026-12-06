@@ -25,13 +25,15 @@
 #                                                     human check (CAPTCHA, "verify it's you"): restore
 #                                                     that page's window, activate its tab, bring the app
 #                                                     to the front. No selector = known human-check URLs
-#   chrome-wrapper minimize <name> [<url-substring>|--window <tab-id>]
+#                                                     in agent windows. Several matches = refuses
+#   chrome-wrapper minimize <name> <url-substring>|--window <tab-id>
 #                                                     put it back once the check is cleared
 #   chrome-wrapper system-profiles                    your DAILY Chrome's profiles (read-only)
 #
 # Each identity also gets a command of its own, so agents have one memorable word:
 #   chrome-wrapper-ecomitram [url] | --port | --stop | --window [session] | --close-window <tab-id>
-#                            | --raise [<url-substring>|--window <tab-id>] | --minimize [same]
+#                            | --raise [<url-substring>|--window <tab-id>]
+#                            | --minimize <url-substring>|--window <tab-id>
 #
 # Clicking the app in the Dock, Spotlight or Cmd+Tab is the same as `open`: the bundle
 # runs a shim that applies the identity's flags, so a click can never start a bare Chrome
@@ -563,31 +565,44 @@ try {
     // is not a target, and the walk stops there: fall back to the iframe itself, which
     // Browser.getWindowForTarget accepts as well.
     const tabOf = (t) => { for (let c = t, i = 0; c && i < 32; c = byId.get(c.parentFrameId), i++) if (c.type === 'page') return c; return t; };
-    let hits;
+    let t;
     if (tab) {
-      const t = byId.get(tab);
+      t = byId.get(tab);
       if (!t || t.type !== 'page') throw new Error(`no tab ${tab} in '${name}' (closed, or not a tab id from --window)`);
-      hits = [t];
     } else {
       const needles = process.env.CW_MATCH ? [process.env.CW_MATCH] : HUMAN_CHECK;
-      hits = targetInfos.filter((t) => (t.type === 'page' || t.type === 'iframe') && needles.some((n) => t.url.includes(n))).map(tabOf);
-      if (!hits.length) throw new Error(process.env.CW_MATCH
+      let found = targetInfos.filter((x) => (x.type === 'page' || x.type === 'iframe') && needles.some((n) => x.url.includes(n))).map(tabOf);
+      found = [...new Map(found.map((x) => [x.targetId, x])).values()];
+      if (!process.env.CW_MATCH) {
+        // The built-in patterns also match the invisible reCAPTCHA and Turnstile frames that
+        // many ordinary pages load, so the default search looks only in windows `window`
+        // opened, never in the user's own.
+        const mine = new Set(lines.filter((l) => l.startsWith(`${name} `)).map((l) => l.slice(name.length + 1)));
+        const kept = [];
+        for (const x of found) if (mine.has(String(await winOf(x.targetId).catch(() => null)))) kept.push(x);
+        found = kept;
+      }
+      if (!found.length) throw new Error(process.env.CW_MATCH
         ? `no page in '${name}' whose url contains "${process.env.CW_MATCH}"`
-        : `no human-check page in '${name}' (looked for: ${HUMAN_CHECK.join(', ')}). Pass a url substring or --window <tab-id>.`);
+        : `no human-check page in an agent window of '${name}' (looked for: ${HUMAN_CHECK.join(', ')}). Pass a url substring or --window <tab-id>.`);
+      // More than one tab means the selector could be someone else's: never guess.
+      if (found.length > 1) throw new Error(`${found.length} tabs in '${name}' match; refusing to guess. Use --window <tab-id>:\n`
+        + found.map((x) => `  ${x.targetId} ${x.url.slice(0, 100)}`).join('\n'));
+      t = found[0];
     }
-    const state = op === 'raise' ? 'normal' : 'minimized';
-    const done = new Set();
-    for (const t of hits) {
-      if (done.has(t.targetId)) continue; done.add(t.targetId);
-      const windowId = await winOf(t.targetId);
-      await cdp('Browser.setWindowBounds', { windowId, bounds: { windowState: state } });
-      if (op === 'raise' && t.type === 'page') await cdp('Target.activateTarget', { targetId: t.targetId });
-      // No read-back through Browser.getWindowBounds: on macOS it reports "maximized" for a
-      // window filling the screen whatever its state. Measured 2026-12-06, Chrome 156: the
-      // window left and rejoined the screen (CGWindowList on-screen count 1 -> 2 -> 1) while
-      // CDP said "maximized" at every step.
-      console.log(`${op === 'raise' ? 'raised' : 'minimized'} window ${windowId} tab ${t.targetId} ${t.url.slice(0, 100)}`);
+    const windowId = await winOf(t.targetId);
+    await cdp('Browser.setWindowBounds', { windowId, bounds: { windowState: op === 'raise' ? 'normal' : 'minimized' } });
+    if (op === 'raise') {
+      // t is an iframe only when its tab could not be traced; try it anyway, and say so if
+      // the tab could not be brought forward inside its window.
+      await cdp('Target.activateTarget', { targetId: t.targetId })
+        .catch((e) => console.error(`chrome-wrapper: warning: window restored, but its tab could not be activated (${e.message})`));
     }
+    // No read-back through Browser.getWindowBounds: on macOS it reports "maximized" for a
+    // window filling the screen whatever its state. Measured 2026-12-06, Chrome 156: the
+    // window left and rejoined the screen (CGWindowList on-screen count 1 -> 2 -> 1) while
+    // CDP said "maximized" at every step.
+    console.log(`${op === 'raise' ? 'raised' : 'minimized'} window ${windowId} tab ${t.targetId} ${t.url.slice(0, 100)}`);
   } else if (op === 'keep') {
     const { spawn } = await import('node:child_process');
     // detached = its own session, so it outlives this script and the agent's shell.
@@ -877,10 +892,15 @@ EOF
     running "$port" || die "'$name' is not running"
     sel_tab=""; sel_url=""
     if [[ "${3:-}" == "--window" ]]; then
-      sel_tab="${4:-}"; [[ -n "$sel_tab" ]] || die "usage: chrome-wrapper $cmd <name> --window <tab-id>"
+      sel_tab="${4:-}"; [[ -n "$sel_tab" && $# -le 4 ]] || die "usage: chrome-wrapper $cmd <name> --window <tab-id>"
     else
+      # An empty argument is a caller's unset variable, not a request for the default search.
+      [[ $# -le 3 && ( $# -lt 3 || -n "$3" ) ]] || die "usage: chrome-wrapper $cmd <name> [<url-substring>|--window <tab-id>]"
       sel_url="${3:-}"
     fi
+    # Once the check is cleared the page's URL has moved on, so a default search would only
+    # find somebody else's check: minimize needs to be told which window.
+    [[ "$cmd" == raise || -n "$sel_tab$sel_url" ]] || die "usage: chrome-wrapper minimize <name> <url-substring>|--window <tab-id>"
     op=lower; [[ "$cmd" == raise ]] && op=raise
     CW_MATCH="$sel_url" window_cdp "$op" "$port" "$name" "$sel_tab" || exit 1
     if [[ "$cmd" == raise ]]; then

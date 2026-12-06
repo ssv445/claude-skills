@@ -113,7 +113,7 @@ it does not launch).
   `chrome-wrapper-<name> --raise --window "$W"`, tell them, and wait; once they clear it,
   `chrome-wrapper-<name> --minimize --window "$W"` and carry on. Never solve or bypass it.
   `--raise <url-substring>` targets by URL instead, and bare `--raise` finds known
-  human-check pages (exit 1 if none).
+  human-check pages in agent windows (exit 1 if none). Several matches → it refuses.
 - A wrong identity shows up as a logged-out browser. That is a signal to stop and ask —
   never to silently fall back to another identity or another browser.
 - One account lives in exactly one identity. If you find the same account signed into two,
