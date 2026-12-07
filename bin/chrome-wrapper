@@ -501,7 +501,7 @@ browser_pid() {
 # and the page reads "visible" + hasFocus() true. It is page-side only: macOS focus stays
 # in the user's app. Emulation lives as long as the CDP session that set it, and
 # agent-browser has no such command, hence a process of its own. It survives navigation and
-# exits when the tab closes or the browser quits.
+# exits when the window's last tab closes or the browser quits. It also mutes the window (below).
 window_cdp() {
   CW_OP="$1" CW_PORT="$2" CW_NAME="$3" CW_TAB="${4:-}" CW_REG="$ROOT/agent-windows" \
     node --input-type=module - <<'JS'
@@ -519,25 +519,103 @@ const cdp = (method, params = {}) => new Promise((ok, bad) => {
 const lines = existsSync(reg) ? readFileSync(reg, 'utf8').split('\n').filter(Boolean) : [];
 // The keeper's body. Shipped to a detached node via its source text (Function#toString),
 // so it must stay self-contained: no references to anything outside this function.
+//
+// It also MUTES the window (Shyam, 2026-12-07: background agents' video and audio must not
+// disturb his work). Chrome has no per-tab mute over CDP (Chrome 158: no such command), and
+// --mute-audio would silence the whole browser, his own windows of a shared identity like
+// shyambot included. So the mute is page-side, in agent windows only: every <video>/<audio>
+// is forced muted (it keeps playing, so pages behave as before), and Web Audio routed to the
+// speakers goes through a zero-gain node. OfflineAudioContext is left alone: silencing it
+// would change audio fingerprints, which bot checks read.
+// Scope: the window's first tab, any tab later opened in that window or by one of its tabs,
+// and their cross-origin iframes (separate targets, e.g. an embedded YouTube player). Each
+// gets focus emulation and the mute. The keeper exits when its last tab is gone.
 async function keeper({ wsUrl, tab }) {
+  function hush() {
+    if (window.__cwHush) return;
+    window.__cwHush = true;
+    const M = HTMLMediaElement.prototype;
+    const muted = Object.getOwnPropertyDescriptor(M, 'muted');
+    const mute = (el) => { if (!muted.get.call(el)) muted.set.call(el, true); };
+    const play = M.play;
+    M.play = function () { mute(this); return play.apply(this, arguments); };
+    // Media events don't bubble, but a capturing listener on the document still sees them:
+    // covers autoplay (no play() call) and a page or player unmuting itself.
+    for (const ev of ['play', 'playing', 'volumechange']) {
+      document.addEventListener(ev, (e) => { if (e.target instanceof HTMLMediaElement) mute(e.target); }, true);
+    }
+    const AN = window.AudioNode && AudioNode.prototype;
+    if (AN && window.AudioContext) {
+      const connect = AN.connect, sinks = new WeakMap();
+      AN.connect = function (dest, ...rest) {
+        if (dest instanceof AudioDestinationNode && dest.context instanceof AudioContext) {
+          let g = sinks.get(dest);
+          if (!g) { g = dest.context.createGain(); g.gain.value = 0; connect.call(g, dest); sinks.set(dest, g); }
+          connect.call(this, g, ...rest);
+          return dest; // connect() returns its argument, for chaining
+        }
+        return connect.apply(this, [dest, ...rest]);
+      };
+    }
+  }
+  const HUSH = `(${hush})()`;
   const ws = new WebSocket(wsUrl);
   await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = bad; });
-  let seq = 0, session = null; const waiting = new Map();
+  let seq = 0, windowId = null; const waiting = new Map();
+  const tabs = new Map();     // page sessionId -> targetId
   const bye = () => process.exit(0);
   ws.onclose = bye; ws.onerror = bye;
-  ws.onmessage = (e) => {
-    const m = JSON.parse(e.data);
-    if (m.method === 'Target.targetDestroyed' && m.params.targetId === tab) bye();
-    if (m.method === 'Target.detachedFromTarget' && m.params.sessionId === session) bye();
-    waiting.get(m.id)?.(m);
-  };
   const cdp = (method, params = {}, sessionId) => new Promise((ok, bad) => {
     const id = ++seq; waiting.set(id, (m) => m.error ? bad(new Error(`${method}: ${m.error.message}`)) : ok(m.result));
     ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
   });
+  // Best effort with a deadline: a child target waits paused until we resume it, so no call
+  // may hang the resume (a stuck iframe would break the page, which is worse than noise).
+  const quiet = (p) => Promise.race([p, new Promise((r) => setTimeout(r, 2000))]).catch(() => {});
+  // Arm one session: a tab (focus + mute) or a frame/worker auto-attached under it (mute;
+  // a worker has no Page domain, so only the resume matters for it). Child targets start
+  // paused (waitForDebuggerOnStart), so the mute is in place before their first script.
+  // Order matters: auto-attach before the resume, or frames nested inside this one (ads,
+  // reCAPTCHA) slip through; evaluate only after it, as a paused frame cannot run it.
+  const arm = async (session, type) => {
+    if (type === 'page') await cdp('Emulation.setFocusEmulationEnabled', { enabled: true }, session);
+    if (type === 'page' || type === 'iframe') {
+      // Without Page.enable the script is dropped on the first cross-site navigation (a new
+      // renderer process): measured 2026-12-07, Chrome 158.
+      await quiet(cdp('Page.enable', {}, session));
+      await quiet(cdp('Page.addScriptToEvaluateOnNewDocument', { source: HUSH, runImmediately: true }, session));
+      await quiet(cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, session));
+    }
+    await quiet(cdp('Runtime.runIfWaitingForDebugger', {}, session));
+    if (type === 'page' || type === 'iframe') await quiet(cdp('Runtime.evaluate', { expression: HUSH }, session));
+  };
+  const adopt = async (targetId) => {
+    const { sessionId } = await cdp('Target.attachToTarget', { targetId, flatten: true });
+    tabs.set(sessionId, targetId);
+    await arm(sessionId, 'page');
+  };
+  const mine = (targetId) => [...tabs.values()].includes(targetId);
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    waiting.get(m.id)?.(m);
+    const p = m.params || {};
+    if (m.method === 'Target.attachedToTarget' && m.sessionId) quiet(arm(p.sessionId, p.targetInfo.type));
+    if (m.method === 'Target.targetCreated' && p.targetInfo.type === 'page' && !mine(p.targetInfo.targetId)) {
+      const t = p.targetInfo;
+      quiet((async () => {
+        const w = (await cdp('Browser.getWindowForTarget', { targetId: t.targetId })).windowId;
+        if (w === windowId || mine(t.openerId)) await adopt(t.targetId);
+      })());
+    }
+    if (m.method === 'Target.detachedFromTarget' && tabs.delete(p.sessionId) && !tabs.size) bye();
+    if (m.method === 'Target.targetDestroyed') {
+      for (const [s, t] of tabs) if (t === p.targetId) tabs.delete(s);
+      if (!tabs.size) bye();
+    }
+  };
+  ({ windowId } = await cdp('Browser.getWindowForTarget', { targetId: tab }));
+  await adopt(tab);
   await cdp('Target.setDiscoverTargets', { discover: true });
-  ({ sessionId: session } = await cdp('Target.attachToTarget', { targetId: tab, flatten: true }));
-  await cdp('Emulation.setFocusEmulationEnabled', { enabled: true }, session);
   console.log('ready');
   setTimeout(bye, 24 * 3600e3); // backstop: never outlive a day, whatever happens
 }
@@ -630,7 +708,7 @@ try {
       child.on('exit', () => { clearTimeout(t); ok(false); });
     });
     child.stdout.destroy(); child.unref();
-    if (!ready) throw new Error('focus keeper did not start: the window works, but pages see it as hidden');
+    if (!ready) throw new Error('focus keeper did not start: the window works, but pages see it as hidden and its sound is NOT muted');
   } else {
     const win = await winOf(tab);
     const entry = `${name} ${win}`;
@@ -884,7 +962,7 @@ EOF
     port="$(launch "$name")"
     mark="cw-$(uuidgen)"
     tab="$(CW_MARK="$mark" window_cdp create "$port" "$name")" || exit 1
-    window_cdp keep "$port" "$name" "$tab" || echo "chrome-wrapper: warning: continuing without focus emulation" >&2
+    window_cdp keep "$port" "$name" "$tab" || echo "chrome-wrapper: warning: continuing without focus emulation or mute" >&2
     if [[ -n "${3:-}" ]]; then
       sess="$3"; bound=""
       if [[ "$sess" =~ ^[A-Za-z0-9._-]+$ && -d "$HOME/.agent-browser" ]]; then
