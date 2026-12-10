@@ -526,7 +526,10 @@ const lines = existsSync(reg) ? readFileSync(reg, 'utf8').split('\n').filter(Boo
 // shyambot included. So the mute is page-side, in agent windows only: every <video>/<audio>
 // is forced muted (it keeps playing, so pages behave as before), and Web Audio routed to the
 // speakers goes through a zero-gain node. OfflineAudioContext is left alone: silencing it
-// would change audio fingerprints, which bot checks read.
+// would change audio fingerprints, which bot checks read. Spoken text (speechSynthesis) is
+// neither of those, as the OS voice plays it, so each utterance is spoken at volume 0: it
+// still runs, and its start/end events still fire, so pages that wait for them don't stall
+// (2026-12-10, epotli's games read their questions aloud during tests).
 // Scope: the window's first tab, any tab later opened in that window or by one of its tabs,
 // and their cross-origin iframes (separate targets, e.g. an embedded YouTube player). Each
 // gets focus emulation and the mute. The keeper exits when its last tab is gone.
@@ -555,6 +558,14 @@ async function keeper({ wsUrl, tab }) {
           return dest; // connect() returns its argument, for chaining
         }
         return connect.apply(this, [dest, ...rest]);
+      };
+    }
+    const SS = window.SpeechSynthesis && SpeechSynthesis.prototype;
+    if (SS) {
+      const speak = SS.speak;
+      SS.speak = function (u) {
+        if (u instanceof SpeechSynthesisUtterance) u.volume = 0;
+        return speak.apply(this, arguments);
       };
     }
   }
