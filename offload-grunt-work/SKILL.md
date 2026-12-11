@@ -47,7 +47,7 @@ All verified working 2026-08-07. `$S` = a scratch dir outside the repo.
 ```bash
 # research — bump the timeout, default is 5m and research blows past it
 agy --sandbox --dangerously-skip-permissions \
-    --model "Gemini 3.8 Flash (High)" --print-timeout 20m -p "…" > "$S/out.md"
+    --model "Gemini 4 Hydrogen (High)" --print-timeout 20m -p "…" > "$S/out.md"
 
 # structured extraction — object lands in .structured_output
 agy --sandbox --dangerously-skip-permissions \
