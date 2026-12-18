@@ -1180,6 +1180,24 @@ tmux_hop() { # replaces this process with a tmux client; returns only to fall th
   # Probe the Keychain itself: over SSH it fails with "User interaction is not
   # allowed" (rc 36). `launchctl managername` can't tell: it reads Background
   # inside any tmux, even one that can read the Keychain (tested 2026-12-18).
+  # Prefer the login item (com.shyam.tmux) to start it: it starts the server
+  # in / with a clean environment. A server started from this shell keeps this
+  # shell's folder as its own, and once that folder is deleted tmux ignores
+  # `new-session -c` and every new pane starts in the deleted folder — Claude
+  # then quits with "current directory no longer exists" (hit 2026-12-18 after
+  # a test started the server in a scratch folder). It would also copy this
+  # shell's whole environment into every session.
+  if ! "$TMUX_BIN" ls >/dev/null 2>&1; then
+    launchctl kickstart "gui/$(id -u)/com.shyam.tmux" >/dev/null 2>&1
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      "$TMUX_BIN" ls >/dev/null 2>&1 && break; sleep 0.2
+    done
+  fi
+  # No login item: start it here, but from $HOME, which won't be deleted.
+  if ! "$TMUX_BIN" ls >/dev/null 2>&1 \
+     && security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
+    (cd "$HOME" && "$TMUX_BIN" start-server)
+  fi
   if ! "$TMUX_BIN" ls >/dev/null 2>&1 \
      && ! security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
     echo
