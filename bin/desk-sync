@@ -151,6 +151,36 @@ sql=$(mktemp -t desk-sync)
     echo "  $(sq "$(uuidgen | tr 'A-Z' 'a-z')"), $(sq "$title"), null, $(sq "$created"),"
     echo "  $(sq "$attach"), $(sq "$fp"), $(sq "$fpo"), $(sq "$mwp"), $(sq "$mwpo"), $(sq "$rc"));"
   done <<< "$list"
+
+  # One window for every project, like the desk: Zed restores the last session
+  # (kv session_id) and groups its workspaces into windows by window_id — the
+  # desk has all of them on one id. So put each synced project in this session
+  # on one window id, and make that the only window in the session's stack.
+  # Values are read inside SQL, after Zed has quit and saved its own state.
+  local_sid=$(uuidgen | tr 'A-Z' 'a-z')
+  echo "insert into remote_connections (kind, host) select 'ssh', $(sq "$DESK")"
+  echo "  where not exists (select 1 from remote_connections where kind='ssh' and host=$(sq "$DESK") and user is null);"
+  echo "insert or ignore into kv_store (key, value) values ('session_id', $(sq "$local_sid"));"
+  echo "create temp table ds (k text primary key, v);"
+  # the no-username connection: the one the threads' remote_connection names
+  echo "insert into ds values ('rc', (select id from remote_connections where kind='ssh' and host=$(sq "$DESK") and user is null order by id limit 1));"
+  echo "insert into ds values ('sid', (select value from kv_store where key='session_id'));"
+  echo "insert into ds values ('win', coalesce((select min(window_id) from workspaces where session_id=(select value from kv_store where key='session_id')), 4294967297));"
+  # the same folder open through the other (username) connection → out of the session
+  echo "update workspaces set session_id=null where session_id=(select v from ds where k='sid')"
+  echo "  and remote_connection_id in (select id from remote_connections where host=$(sq "$DESK"))"
+  echo "  and remote_connection_id != (select v from ds where k='rc');"
+  printf '%s\n' "$list" | cut -f3 | sort -u | while read -r d; do
+    [ -n "$d" ] || continue
+    echo "insert into workspaces (paths, paths_order, remote_connection_id, identity_paths,"
+    echo "  identity_paths_order, path_style, session_id, window_id, timestamp)"
+    echo "  values ($(sq "$d"), '0', (select v from ds where k='rc'), $(sq "$d"), '0', 'unix',"
+    echo "  (select v from ds where k='sid'), (select v from ds where k='win'), CURRENT_TIMESTAMP)"
+    echo "  on conflict (remote_connection_id, paths) do update set"
+    echo "  session_id=excluded.session_id, window_id=excluded.window_id, timestamp=CURRENT_TIMESTAMP;"
+  done
+  echo "update workspaces set window_id=(select v from ds where k='win') where session_id=(select v from ds where k='sid');"
+  echo "insert or replace into kv_store (key, value) values ('session_window_stack', '[' || (select v from ds where k='win') || ']');"
   echo "commit;"
 } > "$sql"
 
@@ -169,10 +199,7 @@ echo "  wrote $(printf '%s\n' "$list" | wc -l | tr -d ' ') threads"
 
 [ -n "${DESK_SYNC_NO_APP:-}" ] && exit 0
 echo "  starting Zed…"
+# restore_on_startup = last_session brings back the one window written above
 open -a Zed
-sleep 3
-printf '%s\n' "$list" | cut -f3 | sort -u | while read -r d; do
-  [ -n "$d" ] && open "zed://ssh/$DESK$d"
-done
-echo "  done. In each project's thread list, open a thread to attach its desk session."
+echo "  done. One window, every project; open a thread to attach its desk session."
 echo "  Undo: desk-sync --undo"
