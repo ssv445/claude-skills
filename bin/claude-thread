@@ -692,6 +692,25 @@ set_title() { # [profile] — default: what a new session here would use
 # run claude in foreground, keep state current around it
 run_claude() { # <uuid> <args...>
   local uuid="$1"; shift
+  # Never run a conversation twice. Since front sessions live in tmux, a closed
+  # tab no longer ends Claude, so "resume what this tab had" can find it still
+  # running (2026-12-18: two copies of one conversation). Go to that copy.
+  local live pane s
+  live=$(pgrep -f "^claude .*$uuid" | head -1)
+  if [ -n "$live" ]; then
+    pane=$(ps -o ppid= -p "$live" | tr -d ' ')
+    s=$([ -n "$TMUX_BIN" ] && "$TMUX_BIN" list-panes -a -F '#{pane_pid} #{session_name}' 2>/dev/null \
+        | awk -v p="$pane" '$1 == p { print $2; exit }')
+    if [ -n "$s" ] && [ -n "${TMUX:-}" ]; then
+      echo "  ${uuid:0:8} is already running (tmux $s) — switching to it"
+      "$TMUX_BIN" switch-client -t "=$s" && exit 0
+    elif [ -n "$s" ]; then
+      echo "  ${uuid:0:8} is already running (tmux $s) — attaching"
+      exec "$TMUX_BIN" attach-session -t "=$s"
+    fi
+    echo "  ${uuid:0:8} is already running in another terminal (pid $live) — not starting a second copy"
+    return 0
+  fi
   local prof; prof=$(resolve_profile "$uuid")
   state start "$uuid" "$(pwd)" "$TERMINAL_ID" "${prof:-main}" >/dev/null
   set_title "$prof"
