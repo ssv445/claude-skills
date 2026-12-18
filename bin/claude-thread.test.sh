@@ -133,6 +133,33 @@ import json, os
 th = json.load(open(os.path.expanduser('~/.claude-thread/state.json')))['threads']
 print(sum(1 for v in th.values() if v['session'] == '$B'))")
   check "N: exactly one tab holds that session" "1" "$n"
+
+  # cld restore: a running claude that died without `state end` (Zed quit,
+  # restart) is listed as interrupted; a held one or a clean exit is not
+  python3 - "$A" "$B" <<'EOF'
+import json, os, sys
+p = os.path.expanduser("~/.claude-thread/state.json")
+st = json.load(open(p))
+st["sessions"][sys.argv[1]].update(status="running", pid=999999)
+st["sessions"][sys.argv[2]].update(status="held", pid=999999)
+st["sessions"][sys.argv[2]].pop("interrupted", None)
+json.dump(st, open(p, "w"), indent=2)
+EOF
+  check "R1: a running session whose process died is interrupted" \
+        "$A	/tmp/proj" "$(state interrupted)"
+  check "R2: still listed on the next call (prune already ran)" \
+        "$A	/tmp/proj" "$(state interrupted)"
+  state start "$A" /tmp/proj "" >/dev/null
+  check "R3: running again → not listed" "" "$(state interrupted)"
+  python3 - "$A" <<'EOF'
+import json, os, sys
+p = os.path.expanduser("~/.claude-thread/state.json")
+st = json.load(open(p)); st["sessions"][sys.argv[1]].update(status="running", pid=999999)
+json.dump(st, open(p, "w"), indent=2)
+EOF
+  state interrupted >/dev/null
+  state end "$A" >/dev/null
+  check "R4: a clean exit clears it" "" "$(state interrupted)"
   rm -rf "$SB"
 }
 
