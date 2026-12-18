@@ -1211,10 +1211,11 @@ restore_cmd() { # [--dry-run]
 # Since front sessions live in tmux (2026-12-18), closing a tab leaves Claude
 # running, and each one holds ~300-500 MB with its MCP servers: the m2-max hit
 # out-of-memory kills on Dec 12, 16 and 17. Shyam's call (2026-12-18): list them
-# here, and sweep the ones nobody has watched or touched for 24 hours.
+# here and end them by hand. No automatic sweep: he decided against a scheduled
+# one, so nothing runs `sweep` on its own; don't add a dispatcher job or timer.
 #   cld ps                                  list (oldest activity first)
 #   cld ps end <n|name>… [--force]          end those (--force: even if attached)
-#   cld ps sweep [--hours 24] [--dry-run]   end unattached ones idle that long
+#   cld ps sweep [--hours 24] [--dry-run]   by hand: end unattached ones idle that long
 # Ending = SIGTERM to that session's claude. Claude saves the conversation as it
 # goes, so it stays resumable, and its wrapper then exits, which closes the tmux
 # session. Not typed /exit: keys sent into a pane nobody is looking at could

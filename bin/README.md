@@ -52,13 +52,13 @@ cld @sun spawn reviewer --brief …                 # …on another account
 cld spawn                                         # what's waiting (--cancel <name>)
 cld ps                                            # cld sessions running in the desk tmux: idle, unseen, MB
 cld ps end 2 3                                    # end those (SIGTERM; conversation stays resumable)
-cld ps sweep [--hours 24] [--dry-run]             # end unseen ones idle that long (hourly job)
+cld ps sweep [--hours 24] [--dry-run]             # by hand: end unseen ones idle that long
 ```
 
 **Idle sessions.** Front sessions live in tmux, so closing a tab leaves Claude running
 (~300-500 MB each). `cld ps sweep` ends the ones no terminal is showing that have had no
-output or input for 24 hours. It runs hourly as the dispatcher job `cld.ps-sweep`. It
-sends SIGTERM rather than typing `/exit`, because keys sent into a pane nobody watches
+output or input for 24 hours. It never runs on its own: Shyam decided against an
+automatic sweep (2026-12-18), so don't schedule it. Ending sends SIGTERM rather than typing `/exit`, because keys sent into a pane nobody watches
 could answer a dialog waiting there. A claude that ignores SIGTERM is reported and left
 running. Only sessions cld made (`cld-*`, tagged `@cld_dir`) are touched.
 
