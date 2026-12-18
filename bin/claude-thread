@@ -1138,7 +1138,101 @@ esac
 
 # Resolved once, before any launch path: which Zed thread this shell is. The
 # nonce briefly replaces the tab title; the set_title calls below put it back.
-TERMINAL_ID="$(zed_terminal_id)"
+# Inside our own tmux session the outer run already resolved it (the probe
+# can't work in there: tmux owns the title), so take the value it passed in.
+if [ -n "${CT_IN_TMUX:-}" ]; then
+  TERMINAL_ID="${CT_TERMINAL_ID:-}"
+else
+  TERMINAL_ID="$(zed_terminal_id)"
+fi
+
+# ── front sessions run inside tmux (Shyam's call, 2026-12-18) ──
+# A session you open yourself (plain `cld`, `cld new`, `cld main`, `cld @x`)
+# runs in a tmux session owned by the desk login's tmux server, so it:
+#   - can read the login Keychain even when started over SSH from the m1-pro
+#     (a process started in an SSH login can't: "Not logged in");
+#   - outlives the terminal: a Wi-Fi drop or a closed tab leaves Claude running,
+#     and the next `cld` in that folder offers to reattach.
+# Never for background agents (`--bg`, `claude agents`), sc passthrough or any
+# call with extra args — those return before this point or carry args — and
+# never for a tab that is about to start a queued `cld spawn` agent.
+# Opt out per call with CLD_NO_TMUX=1.
+TMUX_BIN=$(command -v tmux 2>/dev/null || true)
+[ -z "$TMUX_BIN" ] && [ -x /opt/homebrew/bin/tmux ] && TMUX_BIN=/opt/homebrew/bin/tmux
+
+spawn_waiting() { # is a `cld spawn` request queued for this folder?
+  local f here; here=$(pwd -P)
+  for f in "$SPAWN_DIR"/*.json; do
+    [ -e "$f" ] || continue
+    [ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["cwd"])' "$f" 2>/dev/null)" = "$here" ] \
+      && return 0
+  done
+  return 1
+}
+
+tmux_hop() { # replaces this process with a tmux client; returns only to fall through
+  local here self name list n i pick
+  here=$(pwd -P)
+  self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+  # No server yet: start one only from a shell that can read the login
+  # Keychain (the desk login). A server born in an SSH login inherits that
+  # login's locked Keychain, the exact problem this block exists to avoid.
+  # Probe the Keychain itself: over SSH it fails with "User interaction is not
+  # allowed" (rc 36). `launchctl managername` can't tell: it reads Background
+  # inside any tmux, even one that can read the Keychain (tested 2026-12-18).
+  if ! "$TMUX_BIN" ls >/dev/null 2>&1 \
+     && ! security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
+    echo
+    echo "  cld: the desk tmux isn't running, so Claude can't log in from here."
+    echo "  Someone has to log in at the desk (tmux starts with that login)."
+    echo "  To run without tmux anyway: CLD_NO_TMUX=1 cld"
+    exit 1
+  fi
+  # Sessions of ours for this folder that nobody is watching: offer them first.
+  list=$("$TMUX_BIN" ls -F '#{session_attached}	#{session_name}	#{@cld_dir}	#{pane_title}' 2>/dev/null \
+         | awk -F'\t' -v d="$here" '$1 == 0 && $3 == d { print $2 "\t" $4 }')
+  if [ -n "$list" ]; then
+    n=$(printf '%s\n' "$list" | wc -l | tr -d ' ')
+    echo
+    echo "  Claude sessions still running in this folder (not open anywhere):"
+    i=0
+    while IFS=$'\t' read -r name title; do
+      i=$((i + 1)); printf '   %d) %s  \033[2m%s\033[0m\n' "$i" "$title" "$name"
+    done <<< "$list"
+    if [ "$n" -eq 1 ]; then printf '  Enter=reattach  n=new session > '
+    else printf '  1-%s=reattach  n=new session > ' "$n"; fi
+    read -r pick || exit 0
+    case "$pick" in
+      n|N) ;;
+      *) [ -z "$pick" ] && pick=1
+         name=$(printf '%s\n' "$list" | sed -n "${pick}p" | cut -f1)
+         [ -n "$name" ] && exec "$TMUX_BIN" attach-session -t "=$name" ;;
+    esac
+  fi
+  # New session. The server's own environment is launchd's bare one, so carry
+  # what this shell knows (PATH finds claude, ZED_TERM etc.) into the session.
+  name=$(basename "$here" | tr -c 'A-Za-z0-9_-\n' '-' | cut -c1-24)
+  name="cld-$name-$RANDOM"
+  exec "$TMUX_BIN" new-session -s "$name" -c "$here" \
+    -e CT_IN_TMUX=1 -e "CT_TERMINAL_ID=$TERMINAL_ID" \
+    -e "PATH=$PATH" -e "LANG=${LANG:-en_US.UTF-8}" \
+    -e "ZED_TERM=${ZED_TERM:-}" -e "TERM_PROGRAM=${TERM_PROGRAM:-}" \
+    ${CLAUDE_PROFILE:+-e "CLAUDE_PROFILE=$CLAUDE_PROFILE"} \
+    "$self" "$@"
+}
+
+# Inside our session: tag it with its folder, so the reattach offer above can
+# find it. (Done from in here: a set-option chained after an attaching
+# new-session only runs once that client detaches.)
+[ -n "${CT_IN_TMUX:-}" ] && [ -n "${TMUX:-}" ] && [ -n "$TMUX_BIN" ] \
+  && "$TMUX_BIN" set-option @cld_dir "$(pwd -P)" 2>/dev/null
+
+if [ -z "${TMUX:-}" ] && [ -z "${CLD_NO_TMUX:-}" ] && [ -n "$TMUX_BIN" ] \
+   && [ -t 0 ] && [ -t 1 ] && ! spawn_waiting; then
+  case "$#:${1:-}" in
+    0:|1:new|1:-n) tmux_hop "$@" ;;
+  esac
+fi
 
 # ── sc-managed launches (super.engineering command override) ──
 # sc invokes us with its own args (--session-id <new-id> for new tabs,
