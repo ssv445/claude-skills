@@ -20,6 +20,25 @@
 
 set -u
 
+# ── attach folders (desk-sync) ──
+# `desk-sync` on the travel Mac copies the desk's running threads into its own
+# Zed, each with ~/.claude-thread/attach/<tmux-session>/ as its working folder
+# (a remote Zed thread can't tell us its thread id, but it can start in a
+# folder). Started in one: go to the real project folder (named in .dir) and
+# attach that tmux session; if it has ended, carry on as a normal cld there.
+# First thing in the script: everything below derives paths from the cwd.
+if [ -f ./.dir ] && [ "$(dirname "$(pwd -P)")" = "$(cd "$HOME/.claude-thread/attach" 2>/dev/null && pwd -P)" ]; then
+  _ct_sess=$(basename "$(pwd -P)")
+  _ct_self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+  cd "$(cat ./.dir)" 2>/dev/null || cd "$HOME"
+  _ct_tmux=$(command -v tmux 2>/dev/null || echo /opt/homebrew/bin/tmux)
+  if [ -z "${TMUX:-}" ] && "$_ct_tmux" has-session -t "=$_ct_sess" 2>/dev/null; then
+    exec "$_ct_tmux" attach-session -t "=$_ct_sess"
+  fi
+  echo "  $_ct_sess has ended — starting cld in $(pwd)"
+  exec "$_ct_self" "$@"
+fi
+
 CLAUDE_BIN="${CLAUDE_BIN:-claude}"
 # default flags for every claude launch (same convention as old ~/cld.sh)
 # --chrome dropped: the Chrome extension only pairs in interactive sessions, so
