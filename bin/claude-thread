@@ -501,6 +501,8 @@ ARCHIVE_DIR="$HOME/.claude-thread/archived/$ENC_CWD"
 #   hold <uuid> <tid>        thread is parked on this session without running
 #                            claude — keeps other tabs off it
 #   running                  print uuids running or held (for menu marks)
+#   interrupted              "<uuid>\t<cwd>" of sessions cut off (Zed quit,
+#                            restart) in the last 7 days — for `cld restore`
 state() {
   python3 - "$@" "$$" <<'PY'
 import fcntl, json, os, re, subprocess, sys, time
@@ -548,6 +550,10 @@ def prune():
     for u, s in sess.items():
         if s.get("status") in ("running", "held") and not alive(s.get("pid", 0)) \
            and u not in open_now:
+            # a running claude that died without `state end` was cut off (Zed
+            # quit, restart, crash) — remember it for `cld restore`
+            if s["status"] == "running":
+                s["interrupted"] = time.time()
             s["status"] = "ended"
     # bindings for tabs closed long ago are dead weight — Zed never hands that
     # terminal_id out again. Long TTL: a tab you have not touched in months is
@@ -603,6 +609,7 @@ elif cmd == "start":
     u, cwd, tid, *rest = args
     sess.setdefault(u, {}).update(cwd=cwd, status="running", pid=pid,
                                   last_used=time.time())
+    sess[u].pop("interrupted", None)   # running again: nothing left to restore
     sess[u].setdefault("started", time.time())
     # the account it runs on ("main" or a profile): a resume stays on it, and
     # billing can later tell which subscription did the work
@@ -618,6 +625,15 @@ elif cmd == "end":
     u = args[0]
     if u in sess:
         sess[u].update(status="ended", last_used=time.time())
+        sess[u].pop("interrupted", None)   # a clean exit is not an interruption
+elif cmd == "interrupted":
+    # cut off in the last 7 days and not open anywhere now: "<uuid>\t<cwd>",
+    # most recently interrupted first
+    cutoff = time.time() - 7 * 86400
+    rows = [(s["interrupted"], u, s.get("cwd", "")) for u, s in sess.items()
+            if s.get("status") == "ended" and s.get("interrupted", 0) > cutoff
+            and u not in open_now]
+    out = "\n".join(f"{u}\t{c}" for _, u, c in sorted(rows, reverse=True))
 elif cmd == "bound":
     tid, projdir = args
     u = threads.get(tid, {}).get("session") if tid else None
@@ -1150,12 +1166,53 @@ archive_menu() {
   esac
 }
 
+# ── cld restore ──
+# Brings back, each in its own desk tmux session, every conversation that was
+# cut off (Zed quit, restart, crash) in the last 7 days and isn't open now
+# (prune() marks them `interrupted`). Run by hand after quitting Zed, and by the
+# login item com.shyam.cld-restore after every login. Each one resumes on the
+# account it ran on (run_claude reads it from state). A Zed thread that held
+# one then attaches to it on Enter (run_claude's already-running check).
+restore_cmd() { # [--dry-run]
+  local T self list u cwd name n=0 dry=""
+  [ "${1:-}" = --dry-run ] && dry=1
+  T=$(command -v tmux 2>/dev/null || echo /opt/homebrew/bin/tmux)
+  [ -x "$T" ] || { echo "cld restore: tmux isn't installed"; return 1; }
+  list=$(state interrupted)
+  [ -n "$list" ] || { echo "  nothing to restore"; return 0; }
+  if [ -z "$dry" ] && ! "$T" ls >/dev/null 2>&1; then
+    # same rule as tmux_hop: the login item starts the server, never an SSH login
+    launchctl kickstart "gui/$(id -u)/com.shyam.tmux" >/dev/null 2>&1
+    for _ in 1 2 3 4 5 6 7 8 9 10; do "$T" ls >/dev/null 2>&1 && break; sleep 0.2; done
+    if ! "$T" ls >/dev/null 2>&1; then
+      security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1 \
+        || { echo "cld restore: the desk tmux isn't running and this login can't read the Keychain"; return 1; }
+      (cd "$HOME" && "$T" start-server)
+    fi
+  fi
+  self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+  while IFS=$'\t' read -r u cwd; do
+    [ -n "$u" ] || continue
+    if [ ! -d "$cwd" ]; then echo "  skip ${u:0:8}: folder gone ($cwd)"; continue; fi
+    if [ -n "$dry" ]; then echo "  would restore ${u:0:8}  $cwd"; n=$((n + 1)); continue; fi
+    name=$(basename "$cwd" | tr -c 'A-Za-z0-9_-\n' '-' | cut -c1-24)
+    name="cld-$name-$RANDOM"
+    "$T" new-session -d -s "$name" -c "$cwd" \
+      -e CT_IN_TMUX=1 -e CT_TERMINAL_ID= \
+      -e "PATH=$PATH" -e "LANG=${LANG:-en_US.UTF-8}" \
+      "$self" --resume "$u" \
+      && { echo "  restored ${u:0:8}  $cwd  (tmux $name)"; n=$((n + 1)); }
+  done <<< "$list"
+  if [ -n "$dry" ]; then echo "  $n would be restored"; else echo "  $n restored"; fi
+}
+
 # ── account commands — before the Zed title probe, since they launch nothing ──
 case "${1:-}" in
   profile) shift; profile_cmd "$@"; exit $? ;;
   ask)     shift; ask_main "$@"; exit $? ;;
   quota)   shift; quota_cmd "$@"; exit $? ;;
   usage)   shift; usage_cmd "$@"; exit $? ;;
+  restore) shift; restore_cmd "$@"; exit $? ;;
   # `cld main …` — the main account here, even in a folder mapped to a profile
   # and for a session that started on one; then carries on as plain `cld …`
   main)    shift; export CLAUDE_PROFILE=main ;;
