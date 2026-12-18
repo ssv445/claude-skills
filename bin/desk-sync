@@ -16,22 +16,29 @@
 # update can change it. The database is backed up before every write, and
 # `desk-sync --undo` puts the last backup back.
 #
+# The travel-Mac side uses only tools macOS ships (sqlite3, awk, uuidgen,
+# osascript): python3 there needs the developer tools, and calling it pops an
+# install dialog. Python runs only on the desk (--list).
+#
 #   desk-sync            sync (quits and restarts Zed)
 #   desk-sync --dry-run  show what would be synced, change nothing
 #   desk-sync --undo     restore Zed's database from the last backup
-#   desk-sync --list     (runs on the desk) print running sessions as JSON
+#   desk-sync --list     (runs on the desk) print running sessions, one per line
 set -u
 
 DESK="${DESK_SYNC_HOST:-shyams-macbook-m2max}"
-ZED_DB="$HOME/Library/Application Support/Zed/db/0-stable/db.sqlite"
+ZED_DB="${DESK_SYNC_ZED_DB:-$HOME/Library/Application Support/Zed/db/0-stable/db.sqlite}"
 ATTACH_MARK="/.claude-thread/attach/"   # copied threads' working folders contain this
 
 # ── desk side: list sessions, refresh attach folders ──
+# Output: one line per session, tab-separated:
+#   name attach dir title created_at folder_paths folder_paths_order
+#   main_worktree_paths main_worktree_paths_order
 desk_list() {
   local T; T=$(command -v tmux 2>/dev/null || echo /opt/homebrew/bin/tmux)
   local db; db=$(ls -dt "$HOME/Library/Application Support/Zed/db"/*/db.sqlite 2>/dev/null | head -1)
   python3 -I - "$T" "$db" "$HOME" <<'PY'
-import json, os, shutil, sqlite3, subprocess, sys
+import datetime, os, shutil, sqlite3, subprocess, sys
 tmux, db, home = sys.argv[1:4]
 root = os.path.join(home, ".claude-thread", "attach")
 os.makedirs(root, exist_ok=True)
@@ -65,19 +72,21 @@ if db:
     except Exception:
         pass
 
-out = []
+def clean(v):
+    return str(v if v is not None else "").replace("\t", " ").replace("\n", " ")
+
 for s in sessions:
     a = os.path.join(root, s["name"])
     os.makedirs(a, exist_ok=True)
     with open(os.path.join(a, ".dir"), "w") as fh:
         fh.write(s["dir"])
     r = rows.get(s["name"])
-    out.append(dict(
-        name=s["name"], attach=a, dir=s["dir"],
-        title=(r[0] if r else s["title"]) or os.path.basename(s["dir"]),
-        created_at=r[1] if r else None, created=s["created"],
-        folder_paths=r[2] if r else s["dir"], folder_paths_order=r[3] if r else "0",
-        main_worktree_paths=r[4] if r else s["dir"], main_worktree_paths_order=r[5] if r else "0"))
+    created = r[1] if r else datetime.datetime.fromtimestamp(
+        s["created"], datetime.timezone.utc).isoformat()
+    print("\t".join(clean(v) for v in (
+        s["name"], a, s["dir"], (r[0] if r else s["title"]) or os.path.basename(s["dir"]),
+        created, r[2] if r else s["dir"], r[3] if r else "0",
+        r[4] if r else s["dir"], r[5] if r else "0")))
 
 # attach folders of sessions that are gone
 live = {s["name"] for s in sessions}
@@ -85,14 +94,15 @@ for n in os.listdir(root):
     p = os.path.join(root, n)
     if n not in live and os.path.isdir(p) and os.path.isfile(os.path.join(p, ".dir")):
         shutil.rmtree(p)
-
-print(json.dumps(out))
 PY
 }
 
-zed_running() { pgrep -x zed >/dev/null 2>&1 || pgrep -f "/Zed.app/Contents/MacOS/" >/dev/null 2>&1; }
+zed_running() { pgrep -f "/Zed.app/Contents/MacOS/" >/dev/null 2>&1; }
 
+# Tests run this on the desk against a copy of the database: DESK_SYNC_NO_APP=1
+# keeps it from quitting or opening the desk's own Zed.
 quit_zed() {
+  [ -n "${DESK_SYNC_NO_APP:-}" ] && return 0
   zed_running || return 0
   echo "  quitting Zed…"
   osascript -e 'tell application "Zed" to quit' >/dev/null 2>&1
@@ -100,6 +110,8 @@ quit_zed() {
   echo "  Zed didn't quit (unsaved file dialog?). Quit it yourself, then run desk-sync again."
   exit 1
 }
+
+sq() { local v="${1//\'/\'\'}"; printf "'%s'" "$v"; }   # SQL string literal
 
 case "${1:-}" in
   --list) desk_list; exit $? ;;
@@ -115,20 +127,32 @@ DRY=""; [ "${1:-}" = --dry-run ] && DRY=1
 [ -f "$ZED_DB" ] || { echo "desk-sync: Zed's database not found at $ZED_DB"; exit 1; }
 
 echo "  asking $DESK for its running cld sessions…"
-json=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$DESK" \
-  'zsh -lc "\$HOME/.local/bin/desk-sync --list"') || { echo "desk-sync: can't reach $DESK over SSH"; exit 1; }
-[ -n "$json" ] || { echo "desk-sync: no answer from $DESK"; exit 1; }
-
-python3 -I - "$json" <<'PY'
-import json, sys
-s = json.loads(sys.argv[1])
-if not s:
-    print("  no cld sessions are running on the desk")
-for i, x in enumerate(s, 1):
-    print(f"  {i:>2}) {x['title']}  ({x['dir']})")
-PY
-[ "$(python3 -I -c 'import json,sys; print(len(json.loads(sys.argv[1])))' "$json")" = 0 ] && exit 0
+list=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$DESK" \
+  "zsh -lc \"${DESK_SYNC_REMOTE:-\\\$HOME/.local/bin/desk-sync} --list\"") || { echo "desk-sync: can't reach $DESK over SSH"; exit 1; }
+if [ -z "$list" ]; then echo "  no cld sessions are running on the desk"; exit 0; fi
+printf '%s\n' "$list" | awk -F'\t' '{ printf "  %2d) %s  (%s)\n", NR, $4, $3 }'
 [ -n "$DRY" ] && { echo "  (dry run: Zed not touched)"; exit 0; }
+
+# Reuse the exact remote_connection value Zed wrote for this desk, if any.
+rc=$(sqlite3 -readonly "$ZED_DB" \
+  "select remote_connection from sidebar_terminal_threads where remote_connection like '%\"Hostname\":\"$DESK\"%' limit 1" 2>/dev/null)
+[ -n "$rc" ] || rc="{\"Ssh\":{\"host\":{\"Hostname\":\"$DESK\"},\"username\":null,\"port\":null,\"password\":null,\"args\":null,\"port_forwards\":null,\"connection_timeout\":null,\"nickname\":null,\"upload_binary_over_ssh\":false}}"
+
+# Build the whole change as one transaction: drop the previous sync's threads
+# (only those, never threads made here), insert one per desk session.
+sql=$(mktemp -t desk-sync)
+{
+  echo "begin;"
+  echo "delete from sidebar_terminal_threads where working_directory like $(sq "%$ATTACH_MARK%");"
+  while IFS=$'\t' read -r name attach dir title created fp fpo mwp mwpo; do
+    echo "insert into sidebar_terminal_threads (terminal_id, title, custom_title, created_at,"
+    echo "  working_directory, folder_paths, folder_paths_order, main_worktree_paths,"
+    echo "  main_worktree_paths_order, remote_connection) values ("
+    echo "  $(sq "$(uuidgen | tr 'A-Z' 'a-z')"), $(sq "$title"), null, $(sq "$created"),"
+    echo "  $(sq "$attach"), $(sq "$fp"), $(sq "$fpo"), $(sq "$mwp"), $(sq "$mwpo"), $(sq "$rc"));"
+  done <<< "$list"
+  echo "commit;"
+} > "$sql"
 
 quit_zed
 ts=$(date +%Y%m%d-%H%M%S)
@@ -136,44 +160,19 @@ cp "$ZED_DB" "$ZED_DB.before-desk-sync-$ts"
 # keep the 5 newest backups
 ls -t "$ZED_DB".before-desk-sync-* 2>/dev/null | tail -n +6 | while read -r f; do rm -f "$f"; done
 
-dirs=$(python3 -I - "$ZED_DB" "$json" "$DESK" "$ATTACH_MARK" <<'PY'
-import json, sqlite3, sys, uuid, datetime
-db, sessions, desk, mark = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], sys.argv[4]
-con = sqlite3.connect(db, timeout=5)
-# Reuse the exact remote_connection value Zed wrote for this desk, if any.
-rc = None
-for (v,) in con.execute("select remote_connection from sidebar_terminal_threads where remote_connection is not null"):
-    try:
-        if json.loads(v)["Ssh"]["host"]["Hostname"] == desk:
-            rc = v; break
-    except Exception:
-        pass
-if rc is None:
-    rc = json.dumps({"Ssh": {"host": {"Hostname": desk}, "username": None, "port": None,
-                             "password": None, "args": None, "port_forwards": None,
-                             "connection_timeout": None, "nickname": None,
-                             "upload_binary_over_ssh": False}}, separators=(",", ":"))
-# Replace the previous sync's threads; never touch threads made here.
-con.execute("delete from sidebar_terminal_threads where working_directory like ?", (f"%{mark}%",))
-now = datetime.datetime.now(datetime.timezone.utc)
-for i, s in enumerate(sessions):
-    created = s["created_at"] or (now - datetime.timedelta(seconds=len(sessions) - i)).isoformat()
-    con.execute("insert into sidebar_terminal_threads (terminal_id, title, custom_title, created_at,"
-                " working_directory, folder_paths, folder_paths_order, main_worktree_paths,"
-                " main_worktree_paths_order, remote_connection) values (?,?,?,?,?,?,?,?,?,?)",
-                (str(uuid.uuid4()), s["title"], None, created, s["attach"], s["folder_paths"],
-                 s["folder_paths_order"], s["main_worktree_paths"], s["main_worktree_paths_order"], rc))
-con.commit()
-con.close()
-print("\n".join(sorted({s["dir"] for s in sessions})))
-PY
-) || { echo "desk-sync: writing Zed's database failed; restoring the backup"; cp "$ZED_DB.before-desk-sync-$ts" "$ZED_DB"; exit 1; }
+if ! sqlite3 -bail "$ZED_DB" < "$sql"; then
+  echo "desk-sync: writing Zed's database failed; restoring the backup"
+  cp "$ZED_DB.before-desk-sync-$ts" "$ZED_DB"; rm -f "$sql"; exit 1
+fi
+rm -f "$sql"
+echo "  wrote $(printf '%s\n' "$list" | wc -l | tr -d ' ') threads"
 
+[ -n "${DESK_SYNC_NO_APP:-}" ] && exit 0
 echo "  starting Zed…"
 open -a Zed
 sleep 3
-while read -r d; do
+printf '%s\n' "$list" | cut -f3 | sort -u | while read -r d; do
   [ -n "$d" ] && open "zed://ssh/$DESK$d"
-done <<< "$dirs"
+done
 echo "  done. In each project's thread list, open a thread to attach its desk session."
 echo "  Undo: desk-sync --undo"
