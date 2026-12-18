@@ -492,8 +492,12 @@ quota_tests() {
   cat > "$SB/bin/claude" <<'EOF'
 #!/bin/bash
 if [ "$1" = auth ] && [ "$2" = status ]; then
-  if [ -z "${CLAUDE_CONFIG_DIR:-}" ] || [ -e "$CLAUDE_CONFIG_DIR/.loggedin" ]; then
-    echo '{"loggedIn": true}'; else echo '{"loggedIn": false}'; fi
+  # a distinct email per account: quota --pick skips a profile whose email
+  # matches main's (signed in to main's own account), and two missing emails match
+  if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then echo '{"loggedIn": true, "email": "main@test"}'
+  elif [ -e "$CLAUDE_CONFIG_DIR/.loggedin" ]; then
+    echo "{\"loggedIn\": true, \"email\": \"$(basename "$CLAUDE_CONFIG_DIR")@test\"}"
+  else echo '{"loggedIn": false}'; fi
   exit 0
 fi
 # the probe: log which account ran, answer with a rate_limit_event like the real one
@@ -590,6 +594,54 @@ usage_tests() {
   rm -rf "$SB"
 }
 
+# ── cld ps: listing and ending cld's tmux sessions ─────────────────────────
+# On a private tmux server (-L), never the desk one. Fake claudes: argv0
+# "claude", like the real process. polite exits on SIGTERM; stubborn ignores it.
+ps_tests() {
+  local SB REAL; SB=$(mktemp -d)
+  REAL=$(command -v tmux 2>/dev/null || echo /opt/homebrew/bin/tmux)
+  [ -x "$REAL" ] || { echo "  SKIP  ps tests: no tmux"; return; }
+  mkdir -p "$SB/bin"
+  printf '#!/bin/bash\nexec %s -L %s "$@"\n' "$REAL" "cldtest-$$" > "$SB/bin/tmux"
+  chmod +x "$SB/bin/tmux"
+  printf '#!/bin/bash\n(exec -a claude sleep 9999)\n' > "$SB/polite"
+  printf 'trap "" TERM\nwhile :; do sleep 1; done\n' > "$SB/ignore"
+  printf '#!/bin/bash\n(exec -a claude bash %s)\n' "$SB/ignore" > "$SB/stubborn"
+  chmod +x "$SB/polite" "$SB/stubborn"
+  local T="$SB/bin/tmux"
+  "$T" new-session -d -s cld-polite -c / "$SB/polite"
+  "$T" set-option -t cld-polite @cld_dir /tmp/p
+  "$T" new-session -d -s cld-stubborn -c / "$SB/stubborn"
+  "$T" set-option -t cld-stubborn @cld_dir /tmp/s
+  "$T" new-session -d -s cld-untagged -c / "sleep 9999"   # not made by cld
+  "$T" new-session -d -s other -c / "sleep 9999"
+  "$T" set-option -t other @cld_dir /tmp/o                 # not named cld-*
+  sleep 0.5
+  awk '/^# ── account commands/{exit} {print}' "$WRAPPER" > "$SB/lib.sh"
+  # shellcheck disable=SC1090
+  . "$SB/lib.sh"
+  local out
+  out=$(PATH="$SB/bin:$PATH" TMUX= ps_cmd)
+  check "P1: lists only sessions cld made (cld-* and tagged)" "2" "$(printf '%s\n' "$out" | grep -c ' idle ')"
+  out=$(PATH="$SB/bin:$PATH" TMUX= ps_cmd sweep)
+  check "P2: a 24h sweep leaves fresh sessions alone" "STATUS: ok — ended 0 of 2 cld sessions" \
+        "$(printf '%s\n' "$out" | tail -1)"
+  out=$(PATH="$SB/bin:$PATH" TMUX= ps_cmd sweep --hours 0 --dry-run)
+  check "P3: --dry-run ends nothing" "4" "$("$T" ls 2>/dev/null | wc -l | tr -d ' ')"
+  out=$(PATH="$SB/bin:$PATH" TMUX= ps_cmd sweep --hours 0)
+  check "P4: SIGTERM ends a claude that exits; its session closes" "no" \
+        "$("$T" has-session -t =cld-polite 2>/dev/null && echo yes || echo no)"
+  check "P5: a claude that ignores SIGTERM is left running, reported partial" \
+        "yes|STATUS: partial — ended 1 of 2 cld sessions, 1 left running" \
+        "$("$T" has-session -t =cld-stubborn 2>/dev/null && echo yes || echo no)|$(printf '%s\n' "$out" | tail -1)"
+  check "P6: sessions cld didn't make are never touched" "yes yes" \
+        "$("$T" has-session -t =cld-untagged && echo yes) $("$T" has-session -t =other && echo yes)"
+  check "P7: end refuses an unknown session" "1" \
+        "$(PATH="$SB/bin:$PATH" TMUX= ps_cmd end 9 >/dev/null; echo $?)"
+  "$T" kill-server 2>/dev/null
+  rm -rf "$SB"
+}
+
 echo "── $WRAPPER ──"
 state_tests
 lazy_tests
@@ -597,5 +649,6 @@ project_tests
 profile_tests
 quota_tests
 usage_tests
+ps_tests
 echo "  → $pass passed, $fail failed"
 exit $((fail > 0))

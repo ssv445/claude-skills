@@ -50,7 +50,17 @@ cld @"$(cld quota --pick)" --bg -n job "<task>"   # run on the account with head
 cld spawn reviewer --brief .tmp/briefs/reviewer.md     # queue a long-lived agent here
 cld @sun spawn reviewer --brief …                 # …on another account
 cld spawn                                         # what's waiting (--cancel <name>)
+cld ps                                            # cld sessions running in the desk tmux: idle, unseen, MB
+cld ps end 2 3                                    # end those (SIGTERM; conversation stays resumable)
+cld ps sweep [--hours 24] [--dry-run]             # end unseen ones idle that long (hourly job)
 ```
+
+**Idle sessions.** Front sessions live in tmux, so closing a tab leaves Claude running
+(~300-500 MB each). `cld ps sweep` ends the ones no terminal is showing that have had no
+output or input for 24 hours. It runs hourly as the dispatcher job `cld.ps-sweep`. It
+sends SIGTERM rather than typing `/exit`, because keys sent into a pane nobody watches
+could answer a dialog waiting there. A claude that ignores SIGTERM is reported and left
+running. Only sessions cld made (`cld-*`, tagged `@cld_dir`) are touched.
 
 **Spawned agents.** `cld spawn` queues a named agent for the current folder, with the
 brief copied in. The next terminal thread you open in that folder (`cmd-n`) starts it
