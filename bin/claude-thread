@@ -17,6 +17,7 @@
 #   cld ask "<question>"            read-only answer from the main account
 #   cld quota [--pick] [--no-probe] each account's usage; --pick = account to use
 #   cld usage [period] [--by model|account]  tokens + API-$ per project
+#   cld ps [end <n|name>… | sweep]  cld sessions running in tmux; end idle ones
 
 set -u
 
@@ -1206,6 +1207,163 @@ restore_cmd() { # [--dry-run]
   if [ -n "$dry" ]; then echo "  $n would be restored"; else echo "  $n restored"; fi
 }
 
+# `cld ps` — the cld sessions running in the desk tmux, and ending them.
+# Since front sessions live in tmux (2026-12-18), closing a tab leaves Claude
+# running, and each one holds ~300-500 MB with its MCP servers: the m2-max hit
+# out-of-memory kills on Dec 12, 16 and 17. Shyam's call (2026-12-18): list them
+# here and end them by hand. No automatic sweep: he decided against a scheduled
+# one, so nothing runs `sweep` on its own; don't add a dispatcher job or timer.
+#   cld ps                                  list (oldest activity first)
+#   cld ps end <n|name>… [--force]          end those (--force: even if attached)
+#   cld ps sweep [--hours 24] [--dry-run]   by hand: end unattached ones idle that long
+# Ending = SIGTERM to that session's claude. Claude saves the conversation as it
+# goes, so it stays resumable, and its wrapper then exits, which closes the tmux
+# session. Not typed /exit: keys sent into a pane nobody is looking at could
+# answer a question or permission dialog that is waiting there.
+# Only sessions cld made (named cld-*, tagged @cld_dir); a claude that ignores
+# SIGTERM is reported and left alone, never killed harder.
+ps_cmd() {
+  local tm; tm=$(command -v tmux 2>/dev/null || true)
+  [ -z "$tm" ] && [ -x /opt/homebrew/bin/tmux ] && tm=/opt/homebrew/bin/tmux
+  [ -z "$tm" ] && { echo "cld ps: tmux not found"; return 1; }
+  python3 -I - "$tm" "${TMUX:-}" "$@" <<'PY'
+import os, signal, subprocess, sys, time
+tmux, in_tmux, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+USAGE = ("usage: cld ps | cld ps end <n|name>... [--force] | "
+         "cld ps sweep [--hours 24] [--dry-run]")
+
+def tm(*a):
+    return subprocess.run([tmux, *a], capture_output=True, text=True)
+
+def procs():
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,rss=,args="],
+                         capture_output=True, text=True).stdout
+    p = {}
+    for line in out.splitlines():
+        f = line.split(None, 3)
+        if len(f) >= 3:
+            p[int(f[0])] = (int(f[1]), int(f[2]), f[3] if len(f) > 3 else "")
+    return p
+
+def sessions():
+    r = tm("list-panes", "-a", "-F",
+           "#{session_name}\t#{session_attached}\t#{session_activity}\t"
+           "#{@cld_dir}\t#{pane_pid}\t#{pane_title}")
+    if r.returncode != 0:
+        return []
+    p, seen, out, now = procs(), set(), [], time.time()
+    kids = {}
+    for pid, (ppid, _, _) in p.items():
+        kids.setdefault(ppid, []).append(pid)
+    for line in r.stdout.splitlines():
+        f = line.split("\t")
+        if len(f) < 6 or f[0] in seen or not f[0].startswith("cld-") or not f[3]:
+            continue
+        seen.add(f[0])
+        root, tree, stack = int(f[4]), [], [int(f[4])]
+        while stack:  # the pane's whole process tree: wrapper, claude, MCP servers
+            x = stack.pop(); tree.append(x); stack += kids.get(x, [])
+        claude = next((x for x in tree if x in p and
+                       os.path.basename(p[x][2].split(" ", 1)[0]) == "claude"), None)
+        out.append(dict(name=f[0], attached=f[1] != "0", idle=now - int(f[2] or 0),
+                        dir=f[3], title=f[5], claude=claude, nproc=len(tree),
+                        mb=sum(p[x][1] for x in tree if x in p) // 1024))
+    return sorted(out, key=lambda s: -s["idle"])
+
+def age(sec):
+    sec = int(sec)
+    if sec < 3600: return f"{sec // 60}m"
+    if sec < 86400: return f"{sec // 3600}h"
+    return f"{sec // 86400}d{sec % 86400 // 3600}h"
+
+def show(ss):
+    if not ss:
+        print("  no cld sessions in tmux"); return
+    home = os.path.expanduser("~")
+    for i, s in enumerate(ss, 1):
+        d = s["dir"].replace(home, "~", 1)
+        print(f"  {i:>2}) {age(s['idle']):>6} idle  "
+              f"{'attached' if s['attached'] else 'unseen  '}  {s['mb']:>5} MB  "
+              f"{d}  \033[2m{s['title'][:40]}  {s['name']}\033[0m")
+
+def current():
+    if not in_tmux: return ""
+    return tm("display-message", "-p", "#S").stdout.strip()
+
+def gone(name):
+    return tm("has-session", "-t", f"={name}").returncode != 0
+
+def end(s, force):
+    """True once the session has closed."""
+    fresh = next((x for x in sessions() if x["name"] == s["name"]), None)
+    if fresh is None:
+        print(f"  {s['name']}: already gone"); return True
+    if fresh["name"] == current():
+        print(f"  {s['name']}: that's this session, skipped"); return False
+    if fresh["attached"] and not force:
+        print(f"  {s['name']}: open in a terminal, skipped (--force to end it anyway)")
+        return False
+    if not fresh["claude"] and fresh["nproc"] > 1:
+        # Something runs there but it isn't claude: closing the session would
+        # SIGHUP it. Not ours to end.
+        print(f"  {s['name']}: no claude in it but other programs are running, left alone")
+        return False
+    if fresh["claude"]:
+        os.kill(fresh["claude"], signal.SIGTERM)
+        for _ in range(100):  # up to 20 s for Claude to save and exit
+            try: os.kill(fresh["claude"], 0)
+            except ProcessLookupError: break
+            time.sleep(0.2)
+        else:
+            print(f"  {s['name']}: claude (pid {fresh['claude']}) didn't exit "
+                  "after SIGTERM, left alone"); return False
+    for _ in range(25):  # its wrapper exits next, closing the session
+        if gone(s["name"]): break
+        time.sleep(0.2)
+    if not gone(s["name"]):
+        tm("kill-session", "-t", f"={s['name']}")  # no claude left in it
+    print(f"  {s['name']}: ended ({s['dir']}, {s['mb']} MB freed)")
+    return True
+
+cmd = args[0] if args else "list"
+if cmd == "list":
+    show(sessions())
+elif cmd == "end":
+    force = "--force" in args
+    picks = [a for a in args[1:] if a != "--force"]
+    if not picks: sys.exit(USAGE)
+    ss, ok = sessions(), True
+    for a in picks:
+        s = (ss[int(a) - 1] if a.isdigit() and 0 < int(a) <= len(ss)
+             else next((x for x in ss if x["name"] == a), None))
+        if s is None:
+            print(f"  {a}: no such session (cld ps lists them)"); ok = False; continue
+        ok = end(s, force) and ok
+    sys.exit(0 if ok else 1)
+elif cmd == "sweep":
+    hours, dry = 24.0, "--dry-run" in args
+    if "--hours" in args:
+        try: hours = float(args[args.index("--hours") + 1])
+        except (IndexError, ValueError): sys.exit(USAGE)
+    ss = sessions()
+    stale = [s for s in ss if not s["attached"] and s["idle"] >= hours * 3600]
+    print(f"  scanned {len(ss)} cld sessions; {len(stale)} unseen and idle "
+          f"{hours:g}h or more")
+    ended = failed = 0
+    for s in stale:
+        if dry:
+            print(f"  would end {s['name']} ({age(s['idle'])} idle, {s['dir']})")
+        elif end(s, False): ended += 1
+        else: failed += 1
+    word = "would end" if dry else "ended"
+    n = len(stale) if dry else ended
+    print(f"STATUS: {'partial' if failed else 'ok'} — {word} {n} of {len(ss)} "
+          f"cld sessions" + (f", {failed} left running" if failed else ""))
+else:
+    sys.exit(USAGE)
+PY
+}
+
 # ── account commands — before the Zed title probe, since they launch nothing ──
 case "${1:-}" in
   profile) shift; profile_cmd "$@"; exit $? ;;
@@ -1213,6 +1371,7 @@ case "${1:-}" in
   quota)   shift; quota_cmd "$@"; exit $? ;;
   usage)   shift; usage_cmd "$@"; exit $? ;;
   restore) shift; restore_cmd "$@"; exit $? ;;
+  ps)      shift; ps_cmd "$@"; exit $? ;;
   # `cld main …` — the main account here, even in a folder mapped to a profile
   # and for a session that started on one; then carries on as plain `cld …`
   main)    shift; export CLAUDE_PROFILE=main ;;
