@@ -12,6 +12,12 @@ WRAPPER="$(cd "$(dirname "$WRAPPER")" && pwd)/$(basename "$WRAPPER")"
 # run from a profile session these would leak in (and the profile tests would
 # create profiles in the real folder) — the suite must not depend on its caller
 unset CLAUDE_PROFILES_ROOT CLAUDE_CONFIG_DIR CLAUDE_THREAD_ARGS CLAUDE_PROFILE CLAUDE_BIN
+# run from inside a cld tmux session, the wrapper calls below would think they
+# are that session and re-tag it with the sandbox folder (@cld_dir), so its
+# tab could no longer find it (hit 2026-12-20: cld-manager and
+# remote-session-helper tagged ~/.ct-test.*/www/acme). Zed's vars would make
+# it probe the real tab's title. The ps/reattach tests use a private server.
+unset CT_IN_TMUX CT_TERMINAL_ID TMUX TMUX_PANE ZED_TERM
 # project_list deliberately skips temp paths, and mktemp -d hands out
 # /var/folders on macOS — so that one sandbox has to live under the real HOME
 ORIG_HOME="$HOME"
