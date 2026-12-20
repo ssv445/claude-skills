@@ -65,7 +65,9 @@ brings those sessions back.
 **Switched conversations.** `/resume` or `/clear` inside Claude moves a running process to
 another conversation, but its command line still names the first one. cld goes by
 Claude's own registry (`~/.claude/sessions/<pid>.json`, `sessionId`), so restore, the tab
-binding and "already running" all follow the conversation the process is on now.
+binding and "already running" all follow the conversation the process is on now. Claude
+deletes that file when it exits, so while claude runs, cld copies the id every 5 s to
+`~/.claude-thread/seen/<wrapper pid>`; a switch followed by a quit is still recorded.
 
 **Idle sessions.** Front sessions live in tmux, so closing a tab leaves Claude running
 (~300-500 MB each). `cld ps sweep` ends the ones no terminal is showing that have had no

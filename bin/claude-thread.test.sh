@@ -726,7 +726,7 @@ switch_tests() {
   pane=$("$T" display-message -p -t "=cld-sw:" '#{pane_pid}')
   cpid=$(pgrep -P "$pane" -f '^claude ' | head -1)
   local f
-  for f in state tmux_session_of uuid_in_session; do
+  for f in state tmux_session_of uuid_in_session watch_switch; do
     awk -v f="$f" '$0 ~ "^" f "\\(\\) \\{" {p=1} p {print} p && /^\}$/ {exit}' "$WRAPPER" >> "$SB/lib.sh"
   done
   # shellcheck disable=SC1090
@@ -767,6 +767,55 @@ st["sessions"][u2].pop("interrupted", None); json.dump(st, open(p, "w"))
 EOF
   state end "$U1" >/dev/null
   check "SW7: ending the launched id also ends what it switched to" "" "$(state interrupted)"
+
+  # switch, then quit before any state call: the registry file is gone, only
+  # the watcher's copy (seen/<wrapper pid>) knows. U3 has no record at all yet.
+  local U3=99999999-0000-0000-0000-000000000009
+  python3 - "$js" "$U1" "$$" <<'EOF'
+import json, sys
+p, u1, w = sys.argv[1], sys.argv[2], int(sys.argv[3])
+st = json.load(open(p))
+st["sessions"][u1].update(status="running", pid=w, profile="dev")
+json.dump(st, open(p, "w"))
+EOF
+  mkdir -p "$HOME/.claude-thread/seen"
+  printf '%s\n' "$U3" > "$HOME/.claude-thread/seen/$$"
+  state end "$U1" >/dev/null
+  check "SW8: a switch then a clean quit records the new one, on the same account, ended" \
+        "ended dev no" \
+        "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["sessions"][sys.argv[2]]; print(s["status"], s.get("profile"), "yes" if "interrupted" in s else "no")' "$js" "$U3")"
+  check "SW9: …and clears the watcher's file" "no" \
+        "$([ -e "$HOME/.claude-thread/seen/$$" ] && echo yes || echo no)"
+
+  # the same, but the wrapper died too (Zed quit): restore must offer U3
+  local U4=88888888-0000-0000-0000-000000000008 dead
+  bash -c 'exit 0' & dead=$!; wait "$dead"
+  python3 - "$js" "$U1" "$dead" <<'EOF'
+import json, sys
+p, u1, w = sys.argv[1], sys.argv[2], int(sys.argv[3])
+st = json.load(open(p))
+st["sessions"][u1].update(status="running", pid=w)
+json.dump(st, open(p, "w"))
+EOF
+  printf '%s\n' "$U4" > "$HOME/.claude-thread/seen/$dead"
+  check "SW10: cut off after a switch → restore offers the one it switched to" "$U4" \
+        "$(state interrupted | cut -f1)"
+
+  # the watcher: a wrapper whose child has a registry file gets it copied
+  printf 'sleep 30 & wait\n' > "$SB/wrap"
+  bash "$SB/wrap" & local W=$!
+  sleep 0.3
+  local kid; kid=$(pgrep -P "$W" | head -1)
+  printf '{"sessionId":"%s"}\n' "$U2" > "$HOME/.claude/sessions/$kid.json"
+  watch_switch "$W" & local WS=$!
+  sleep 6
+  check "SW11: the watcher copies the conversation the child is on" "$U2" \
+        "$(cat "$HOME/.claude-thread/seen/$W" 2>/dev/null)"
+  kill "$kid" "$W" 2>/dev/null; wait "$W" 2>/dev/null
+  sleep 5.5
+  check "SW12: the watcher stops once its wrapper is gone" "no" \
+        "$(kill -0 "$WS" 2>/dev/null && echo yes || echo no)"
+  kill "$WS" 2>/dev/null
   rm -rf "$SB"
 }
 
