@@ -642,6 +642,69 @@ ps_tests() {
   rm -rf "$SB"
 }
 
+# ── a Zed tab reattaches its own tmux session ──────────────────────────────
+# Zed restart: tmux keeps Claude running, the restored tab runs cld again with
+# its old terminal_id. It must go straight back to the conversation it held,
+# not stop at the "which session?" prompt (2026-12-20: every tab stopped there).
+# Private tmux server; a stub tmux records attach-session instead of attaching.
+reattach_tests() {
+  local SB REAL; SB=$(mktemp -d); export HOME="$SB/home"
+  REAL=$(command -v tmux 2>/dev/null || echo /opt/homebrew/bin/tmux)
+  [ -x "$REAL" ] || { echo "  SKIP  reattach tests: no tmux"; return; }
+  mkdir -p "$SB/bin" "$HOME/.claude-thread" "$SB/proj"
+  local SOCK="cldtest-r$$" U1=cccccccc-0000-0000-0000-000000000003 U2=dddddddd-0000-0000-0000-000000000004
+  printf '#!/bin/bash\nexec %s -L %s "$@"\n' "$REAL" "$SOCK" > "$SB/bin/tmux"
+  printf '#!/bin/bash\n[ "$1" = attach-session ] && { echo "ATTACH $*"; exit 0; }\nexec %s -L %s "$@"\n' \
+    "$REAL" "$SOCK" > "$SB/bin/tmux-stub"
+  # a fake claude like cld's: a child of the pane's shell, args "claude … --resume <uuid>"
+  printf 'while :; do sleep 1; done\n' > "$SB/loop"
+  printf '#!/bin/bash\n(exec -a claude bash %s --resume "$1")\n' "$SB/loop" > "$SB/fake"
+  chmod +x "$SB/bin/tmux" "$SB/bin/tmux-stub" "$SB/fake"
+  local T="$SB/bin/tmux" P; P=$(cd "$SB/proj" && pwd -P)
+  "$T" new-session -d -s cld-mine -c "$P" "$SB/fake $U1"
+  "$T" set-option -t cld-mine @cld_dir "$P"
+  "$T" new-session -d -s cld-other -c "$P" "$SB/fake $U2"
+  "$T" set-option -t cld-other @cld_dir "$P"
+  sleep 0.5
+  local f
+  for f in state tmux_session_of uuid_in_session tmux_hop; do
+    awk -v f="$f" '$0 ~ "^" f "\\(\\) \\{" {p=1} p {print} p && /^\}$/ {exit}' "$WRAPPER" >> "$SB/lib.sh"
+  done
+  # shellcheck disable=SC1090
+  . "$SB/lib.sh"
+  local TMUX_BIN="$SB/bin/tmux-stub" TERMINAL_ID=tab-1 out
+  # seed: both conversations known, tab-1 last showed U1
+  python3 - "$U1" "$U2" "$P" <<'EOF'
+import json, os, sys, time
+u1, u2, cwd = sys.argv[1:]
+p = os.path.expanduser("~/.claude-thread/state.json")
+s = {u: {"cwd": cwd, "status": "ended", "pid": 999999, "last_used": time.time()} for u in (u1, u2)}
+json.dump({"sessions": s, "threads": {"tab-1": {"session": u1, "cwd": cwd, "updated": time.time()}}},
+          open(p, "w"))
+EOF
+  check "RA1: state live — the tab's conversation, running now" "$U1" "$(state live tab-1)"
+  check "RA2: state live — nothing for an unknown tab" "" "$(state live tab-9)"
+  out=$(cd "$P" && TMUX= tmux_hop </dev/null)
+  check "RA3: a restored tab reattaches its own session, no prompt" \
+        "ATTACH attach-session -t =cld-mine" "$out"
+  "$T" kill-session -t =cld-mine
+  sleep 0.3
+  check "RA4: state live — empty once that conversation stopped" "" "$(state live tab-1)"
+  out=$(cd "$P" && TMUX= tmux_hop </dev/null)
+  check "RA5: its conversation gone, the tab offers the others instead" "yes" \
+        "$(printf '%s\n' "$out" | grep -q 'still running in this folder' && echo yes)"
+  out=$(cd "$P" && TMUX= tmux_hop <<< "")
+  check "RA6: picking one from the list attaches it" "ATTACH attach-session -t =cld-other" \
+        "$(printf '%s\n' "$out" | grep -o 'ATTACH.*')"
+  check "RA7: …and binds the tab to it, so the next restart skips the prompt" "$U2" "$(state live tab-1)"
+  TERMINAL_ID=""
+  out=$(cd "$P" && TMUX= tmux_hop </dev/null)
+  check "RA8: a tab with no terminal_id still gets the list" "yes" \
+        "$(printf '%s\n' "$out" | grep -q 'still running in this folder' && echo yes)"
+  "$T" kill-server 2>/dev/null
+  rm -rf "$SB"
+}
+
 echo "── $WRAPPER ──"
 state_tests
 lazy_tests
@@ -650,5 +713,6 @@ profile_tests
 quota_tests
 usage_tests
 ps_tests
+reattach_tests
 echo "  → $pass passed, $fail failed"
 exit $((fail > 0))
