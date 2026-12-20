@@ -886,16 +886,23 @@ run_claude() { # <uuid> <args...>
 # and the one actually used gets no record — a later resume of it would pick
 # the wrong account (found by wh-manager, 2026-12-20). Every 5 s: a switch
 # then quit inside 5 s is missed, and that's the only gap.
+# Light by design (~40 run at once): the claude pid is looked up once, then a
+# round is one `sleep` plus bash builtins (read, regex), and it writes only on
+# change.
 watch_switch() { # <wrapper pid>
-  local out="$HOME/.claude-thread/seen/$1" c id
+  local out="$HOME/.claude-thread/seen/$1" reg="$HOME/.claude/sessions" c="" k j id last=""
   mkdir -p "${out%/*}"
   while kill -0 "$1" 2>/dev/null; do
     sleep 5
-    for c in $(pgrep -P "$1"); do
-      id=$(grep -oE '"sessionId": *"[0-9a-f-]{36}"' "$HOME/.claude/sessions/$c.json" 2>/dev/null \
-           | grep -oE '[0-9a-f-]{36}')
-      [ -n "$id" ] && { printf '%s\n' "$id" > "$out"; break; }
-    done
+    if [ -z "$c" ]; then   # claude registers a moment after it starts
+      for k in $(pgrep -P "$1"); do [ -f "$reg/$k.json" ] && { c=$k; break; }; done
+      [ -n "$c" ] || continue
+    fi
+    j=""; IFS= read -r -d '' j < "$reg/$c.json" 2>/dev/null
+    [[ $j =~ \"sessionId\":\ *\"([0-9a-f-]{36})\" ]] || continue
+    id=${BASH_REMATCH[1]}
+    [ "$id" = "$last" ] && continue
+    printf '%s\n' "$id" > "$out"; last=$id
   done
 }
 

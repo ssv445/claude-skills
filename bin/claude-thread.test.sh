@@ -811,6 +811,9 @@ EOF
   sleep 6
   check "SW11: the watcher copies the conversation the child is on" "$U2" \
         "$(cat "$HOME/.claude-thread/seen/$W" 2>/dev/null)"
+  printf '{"sessionId":"%s"}\n' "$U3" > "$HOME/.claude/sessions/$kid.json"
+  sleep 5.5
+  check "SW11b: …and a later switch too" "$U3" "$(cat "$HOME/.claude-thread/seen/$W" 2>/dev/null)"
   kill "$kid" "$W" 2>/dev/null; wait "$W" 2>/dev/null
   sleep 5.5
   check "SW12: the watcher stops once its wrapper is gone" "no" \
