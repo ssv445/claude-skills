@@ -55,6 +55,13 @@ cld ps end 2 3                                    # end those (SIGTERM; conversa
 cld ps sweep [--hours 24] [--dry-run]             # by hand: end unseen ones idle that long
 ```
 
+**Zed restart.** Quitting Zed leaves every front session running in tmux. When Zed
+restores a tab, cld looks up the conversation that tab last showed (by Zed's
+`terminal_id`) and, if it is still running, reattaches straight to it with no prompt.
+Otherwise it lists that folder's unseen sessions; the one you pick becomes the tab's own,
+so the next restart brings it back by itself. A Mac restart ends tmux too; `cld restore`
+brings those sessions back.
+
 **Idle sessions.** Front sessions live in tmux, so closing a tab leaves Claude running
 (~300-500 MB each). `cld ps sweep` ends the ones no terminal is showing that have had no
 output or input for 24 hours. It never runs on its own: Shyam decided against an

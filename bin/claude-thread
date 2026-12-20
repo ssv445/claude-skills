@@ -499,6 +499,9 @@ ARCHIVE_DIR="$HOME/.claude-thread/archived/$ENC_CWD"
 #   profiles                 "<uuid>\t<profile>" for every non-main session
 #   end <uuid>               mark session ended
 #   bound <tid> <projdir>    print the session this thread holds, if resumable
+#   live <tid>               print the session this thread holds, if a claude
+#                            is running it right now
+#   bind <tid> <uuid>        this thread now shows that session (a reattach)
 #   hold <uuid> <tid>        thread is parked on this session without running
 #                            claude — keeps other tabs off it
 #   running                  print uuids running or held (for menu marks)
@@ -642,6 +645,17 @@ elif cmd == "bound":
     if u and sess.get(u, {}).get("status") == "ended" and u not in open_now \
        and os.path.exists(os.path.join(projdir, u + ".jsonl")):
         out = u
+elif cmd == "bind":
+    tid, u = args
+    if u in sess:
+        bind(tid, u, sess[u].get("cwd", ""))
+elif cmd == "live":
+    # the conversation this Zed thread last held, if a claude is running it now
+    # (in tmux, after a Zed restart) — tmux_hop reattaches to it
+    tid, = args
+    u = threads.get(tid, {}).get("session") if tid else None
+    if u and u in open_now:
+        out = u
 elif cmd == "hold":
     u, tid = args
     if u in sess:
@@ -725,18 +739,38 @@ set_title() { # [profile] — default: what a new session here would use
   printf '\033]0;%s\007' "$title"
 }
 
+# the tmux session whose pane runs claude on this conversation, if any (cld
+# runs claude as a child of the pane's own process, so match on its parent)
+tmux_session_of() { # <uuid>
+  local live pane
+  [ -n "${TMUX_BIN:-}" ] && [ -n "$1" ] || return 0   # "" would match any claude
+  live=$(pgrep -f "^claude .*$1" | head -1)
+  [ -n "$live" ] || return 0
+  pane=$(ps -o ppid= -p "$live" | tr -d ' ')
+  "$TMUX_BIN" list-panes -a -F '#{pane_pid} #{session_name}' 2>/dev/null \
+    | awk -v p="$pane" '$1 == p { print $2; exit }'
+}
+
+# the conversation the claude in this tmux session runs, if any
+uuid_in_session() { # <session name>
+  local pane
+  # "=name:" — display-message wants a pane target; a bare "=name" prints nothing
+  pane=$("$TMUX_BIN" display-message -p -t "=$1:" '#{pane_pid}' 2>/dev/null)
+  [ -n "$pane" ] || return 0
+  ps -o args= -p "$(pgrep -P "$pane" -f '^claude ' | head -1)" 2>/dev/null \
+    | grep -oE -- '--(resume|session-id) [0-9a-f-]{36}' | head -1 | cut -d' ' -f2
+}
+
 # run claude in foreground, keep state current around it
 run_claude() { # <uuid> <args...>
   local uuid="$1"; shift
   # Never run a conversation twice. Since front sessions live in tmux, a closed
   # tab no longer ends Claude, so "resume what this tab had" can find it still
   # running (2026-12-18: two copies of one conversation). Go to that copy.
-  local live pane s
+  local live s
   live=$(pgrep -f "^claude .*$uuid" | head -1)
   if [ -n "$live" ]; then
-    pane=$(ps -o ppid= -p "$live" | tr -d ' ')
-    s=$([ -n "$TMUX_BIN" ] && "$TMUX_BIN" list-panes -a -F '#{pane_pid} #{session_name}' 2>/dev/null \
-        | awk -v p="$pane" '$1 == p { print $2; exit }')
+    s=$(tmux_session_of "$uuid")
     if [ -n "$s" ] && [ -n "${TMUX:-}" ]; then
       echo "  ${uuid:0:8} is already running (tmux $s) — switching to it"
       "$TMUX_BIN" switch-client -t "=$s" && exit 0
@@ -1460,6 +1494,16 @@ tmux_hop() { # replaces this process with a tmux client; returns only to fall th
     echo "  To run without tmux anyway: CLD_NO_TMUX=1 cld"
     exit 1
   fi
+  # A Zed thread Zed restored (app restart) comes back with its terminal_id.
+  # If the conversation it held is still running in tmux, that's this tab's
+  # own session: go straight back to it, no question asked (Shyam, 2026-12-20:
+  # after a Zed restart every tab sat at the prompt below, so none came back).
+  local mine sess
+  mine=$([ -n "$TERMINAL_ID" ] && state live "$TERMINAL_ID")
+  if [ -n "$mine" ]; then
+    sess=$(tmux_session_of "$mine")
+    [ -n "$sess" ] && exec "$TMUX_BIN" attach-session -t "=$sess"
+  fi
   # Sessions of ours for this folder that nobody is watching: offer them first.
   list=$("$TMUX_BIN" ls -F '#{session_attached}	#{session_name}	#{@cld_dir}	#{pane_title}' 2>/dev/null \
          | awk -F'\t' -v d="$here" '$1 == 0 && $3 == d { print $2 "\t" $4 }')
@@ -1478,7 +1522,13 @@ tmux_hop() { # replaces this process with a tmux client; returns only to fall th
       n|N) ;;
       *) [ -z "$pick" ] && pick=1
          name=$(printf '%s\n' "$list" | sed -n "${pick}p" | cut -f1)
-         [ -n "$name" ] && exec "$TMUX_BIN" attach-session -t "=$name" ;;
+         if [ -n "$name" ]; then
+           # this tab shows that conversation from now on, so the next Zed
+           # restart brings it straight back (the check above)
+           mine=$(uuid_in_session "$name")
+           [ -n "$TERMINAL_ID" ] && [ -n "$mine" ] && state bind "$TERMINAL_ID" "$mine" >/dev/null
+           exec "$TMUX_BIN" attach-session -t "=$name"
+         fi ;;
     esac
   fi
   # New session. The server's own environment is launchd's bare one, so carry
