@@ -705,6 +705,123 @@ EOF
   rm -rf "$SB"
 }
 
+# ── a claude that switched conversation inside Claude (/resume, /clear) ────
+# Its argv still names the one it started with; Claude's registry
+# (~/.claude/sessions/<pid>.json) names the one it is on now. cld must follow
+# the registry (2026-12-20, wh-manager: three live claudes had switched).
+switch_tests() {
+  local SB REAL; SB=$(mktemp -d); export HOME="$SB/home"
+  REAL=$(command -v tmux 2>/dev/null || echo /opt/homebrew/bin/tmux)
+  [ -x "$REAL" ] || { echo "  SKIP  switch tests: no tmux"; return; }
+  mkdir -p "$SB/bin" "$HOME/.claude-thread" "$HOME/.claude/sessions" "$SB/proj"
+  local SOCK="cldtest-s$$" U1=eeeeeeee-0000-0000-0000-000000000005 U2=ffffffff-0000-0000-0000-000000000006
+  printf '#!/bin/bash\nexec %s -L %s "$@"\n' "$REAL" "$SOCK" > "$SB/bin/tmux"
+  printf 'while :; do sleep 1; done\n' > "$SB/loop"
+  printf '#!/bin/bash\n(exec -a claude bash %s --resume "$1")\n' "$SB/loop" > "$SB/fake"
+  chmod +x "$SB/bin/tmux" "$SB/fake"
+  local T="$SB/bin/tmux" P; P=$(cd "$SB/proj" && pwd -P)
+  "$T" new-session -d -s cld-sw -c "$P" "$SB/fake $U1"
+  sleep 0.5
+  local pane cpid
+  pane=$("$T" display-message -p -t "=cld-sw:" '#{pane_pid}')
+  cpid=$(pgrep -P "$pane" -f '^claude ' | head -1)
+  local f
+  for f in state tmux_session_of uuid_in_session watch_switch; do
+    awk -v f="$f" '$0 ~ "^" f "\\(\\) \\{" {p=1} p {print} p && /^\}$/ {exit}' "$WRAPPER" >> "$SB/lib.sh"
+  done
+  # shellcheck disable=SC1090
+  . "$SB/lib.sh"
+  local TMUX_BIN="$T"
+  # cld launched U1 in this pane (the pane's process is the wrapper), tab-1 shows it
+  python3 - "$U1" "$P" "$pane" <<'EOF'
+import json, os, sys, time
+u1, cwd, pane = sys.argv[1], sys.argv[2], int(sys.argv[3])
+p = os.path.expanduser("~/.claude-thread/state.json")
+json.dump({"sessions": {u1: {"cwd": cwd, "status": "running", "pid": pane,
+                             "last_used": time.time(), "profile": "dev"}},
+           "threads": {"tab-1": {"session": u1, "cwd": cwd, "updated": time.time()}}},
+          open(p, "w"))
+EOF
+  check "SW1: before a switch, argv decides: U1 is in the session" "$U1" "$(uuid_in_session cld-sw)"
+  # now Claude records that this process moved to U2
+  printf '{"sessionId": "%s"}\n' "$U2" > "$HOME/.claude/sessions/$cpid.json"
+  check "SW2: the session now holds U2" "$U2" "$(uuid_in_session cld-sw)"
+  check "SW3: U2 is found in its tmux session; U1 is not" "cld-sw|" \
+        "$(tmux_session_of "$U2")|$(tmux_session_of "$U1")"
+  check "SW4: the tab follows the switch" "$U2" "$(state live tab-1)"
+  local js; js="$HOME/.claude-thread/state.json"
+  check "SW5: state moved: U1 ended, U2 running on the same account" "ended running dev" \
+        "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["sessions"]; print(s[sys.argv[2]]["status"], s[sys.argv[3]]["status"], s[sys.argv[3]].get("profile"))' "$js" "$U1" "$U2")"
+  kill "$cpid" 2>/dev/null; "$T" kill-server 2>/dev/null
+  sleep 0.3
+  check "SW6: cut off now → restore offers U2, not U1" "$U2" "$(state interrupted | cut -f1)"
+  # a clean exit: run_claude ends the id it launched (U1); U2 must end with it
+  # (the wrapper is alive when it calls end: stand in with this shell's pid)
+  python3 - "$js" "$U1" "$U2" "$$" <<'EOF'
+import json, sys
+p, u1, u2, w = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+st = json.load(open(p))
+st["sessions"][u1]["pid"] = w
+st["sessions"][u2].update(status="running", pid=w)
+st["sessions"][u2].pop("interrupted", None); json.dump(st, open(p, "w"))
+EOF
+  state end "$U1" >/dev/null
+  check "SW7: ending the launched id also ends what it switched to" "" "$(state interrupted)"
+
+  # switch, then quit before any state call: the registry file is gone, only
+  # the watcher's copy (seen/<wrapper pid>) knows. U3 has no record at all yet.
+  local U3=99999999-0000-0000-0000-000000000009
+  python3 - "$js" "$U1" "$$" <<'EOF'
+import json, sys
+p, u1, w = sys.argv[1], sys.argv[2], int(sys.argv[3])
+st = json.load(open(p))
+st["sessions"][u1].update(status="running", pid=w, profile="dev")
+json.dump(st, open(p, "w"))
+EOF
+  mkdir -p "$HOME/.claude-thread/seen"
+  printf '%s\n' "$U3" > "$HOME/.claude-thread/seen/$$"
+  state end "$U1" >/dev/null
+  check "SW8: a switch then a clean quit records the new one, on the same account, ended" \
+        "ended dev no" \
+        "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["sessions"][sys.argv[2]]; print(s["status"], s.get("profile"), "yes" if "interrupted" in s else "no")' "$js" "$U3")"
+  check "SW9: …and clears the watcher's file" "no" \
+        "$([ -e "$HOME/.claude-thread/seen/$$" ] && echo yes || echo no)"
+
+  # the same, but the wrapper died too (Zed quit): restore must offer U3
+  local U4=88888888-0000-0000-0000-000000000008 dead
+  bash -c 'exit 0' & dead=$!; wait "$dead"
+  python3 - "$js" "$U1" "$dead" <<'EOF'
+import json, sys
+p, u1, w = sys.argv[1], sys.argv[2], int(sys.argv[3])
+st = json.load(open(p))
+st["sessions"][u1].update(status="running", pid=w)
+json.dump(st, open(p, "w"))
+EOF
+  printf '%s\n' "$U4" > "$HOME/.claude-thread/seen/$dead"
+  check "SW10: cut off after a switch → restore offers the one it switched to" "$U4" \
+        "$(state interrupted | cut -f1)"
+
+  # the watcher: a wrapper whose child has a registry file gets it copied
+  printf 'sleep 30 & wait\n' > "$SB/wrap"
+  bash "$SB/wrap" & local W=$!
+  sleep 0.3
+  local kid; kid=$(pgrep -P "$W" | head -1)
+  printf '{"sessionId":"%s"}\n' "$U2" > "$HOME/.claude/sessions/$kid.json"
+  watch_switch "$W" & local WS=$!
+  sleep 6
+  check "SW11: the watcher copies the conversation the child is on" "$U2" \
+        "$(cat "$HOME/.claude-thread/seen/$W" 2>/dev/null)"
+  printf '{"sessionId":"%s"}\n' "$U3" > "$HOME/.claude/sessions/$kid.json"
+  sleep 5.5
+  check "SW11b: …and a later switch too" "$U3" "$(cat "$HOME/.claude-thread/seen/$W" 2>/dev/null)"
+  kill "$kid" "$W" 2>/dev/null; wait "$W" 2>/dev/null
+  sleep 5.5
+  check "SW12: the watcher stops once its wrapper is gone" "no" \
+        "$(kill -0 "$WS" 2>/dev/null && echo yes || echo no)"
+  kill "$WS" 2>/dev/null
+  rm -rf "$SB"
+}
+
 echo "── $WRAPPER ──"
 state_tests
 lazy_tests
@@ -714,5 +831,6 @@ quota_tests
 usage_tests
 ps_tests
 reattach_tests
+switch_tests
 echo "  → $pass passed, $fail failed"
 exit $((fail > 0))
