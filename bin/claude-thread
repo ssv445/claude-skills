@@ -502,6 +502,10 @@ ARCHIVE_DIR="$HOME/.claude-thread/archived/$ENC_CWD"
 #   live <tid>               print the session this thread holds, if a claude
 #                            is running it right now
 #   bind <tid> <uuid>        this thread now shows that session (a reattach)
+#   pidof <uuid>             pid of the claude on that conversation now
+#   conv <pid>               conversation the claude child of <pid> is on now
+# Every call first follows any claude that switched conversation (/resume,
+# /clear) to the one it is on now: see live_claudes and prune.
 #   hold <uuid> <tid>        thread is parked on this session without running
 #                            claude — keeps other tabs off it
 #   running                  print uuids running or held (for menu marks)
@@ -529,26 +533,64 @@ def alive(p):
     except Exception:
         return False
 
-# session UUIDs referenced by ANY live claude process, regardless of who
-# launched it (sc passthrough, Zed, manual, a crashed terminal that never
-# updated state). This is the source of truth for "is it already open".
-def live_uuids():
+# Every live claude process, regardless of who launched it (sc passthrough,
+# Zed, manual, a crashed terminal that never updated state): pid ->
+# (conversation it is on now, parent pid). Its argv only says which one it
+# started with; /resume or /clear inside Claude moves it to another, and
+# Claude records that in its peer registry, ~/.claude/sessions/<pid>.json
+# (shared by every profile). So the registry wins and argv is the fallback
+# (2026-12-20, found by wh-manager: three claudes had switched, and cld still
+# took them for their old conversation).
+def live_claudes():
     try:
-        ps = subprocess.run(["ps", "-eo", "command"], capture_output=True,
+        ps = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True,
                             text=True, timeout=3).stdout
     except Exception:
-        return set()
-    found = set()
+        return {}
+    reg = os.path.expanduser("~/.claude/sessions")
+    found = {}
     for line in ps.splitlines():
-        if "claude" not in line:
+        parts = line.split(None, 2)
+        # argv0 "claude" or a path to it (sc and others launch by full path)
+        if len(parts) < 3 or os.path.basename(parts[2].split()[0]) != "claude":
             continue
-        for m in re.finditer(r"--(?:resume|session-id)\s+([0-9a-f-]{36})", line):
-            found.add(m.group(1))
+        p, pp = int(parts[0]), int(parts[1])
+        m = re.search(r"--(?:resume|session-id)\s+([0-9a-f-]{36})", parts[2])
+        u = m.group(1) if m else None
+        try:
+            u = json.load(open(os.path.join(reg, f"{p}.json"))).get("sessionId") or u
+        except Exception:
+            pass
+        if u:
+            found[p] = (u, pp)
     return found
 
-open_now = live_uuids()
+claudes = live_claudes()
+# the source of truth for "is it already open"
+open_now = {u for u, _ in claudes.values()}
 
 def prune():
+    # A wrapper's claude switched conversation: what it holds now is the new
+    # one. Move the record (and the tab bound to it) over, so `cld restore`
+    # brings back what was really open and the old one is free to resume.
+    on_now = {pp: u for u, pp in claudes.values()}
+    for u, s in list(sess.items()):
+        new = on_now.get(s.get("pid", 0))
+        if s.get("status") != "running" or not new or new == u:
+            continue
+        s.update(status="ended", last_used=time.time())
+        s.pop("interrupted", None)
+        n = sess.setdefault(new, {})
+        n.update(cwd=s.get("cwd", ""), status="running", pid=s["pid"],
+                 last_used=time.time())
+        n.pop("interrupted", None)
+        n.setdefault("started", time.time())
+        if s.get("profile"):
+            n["profile"] = s["profile"]   # the account this process runs on
+        for t in st.setdefault("threads", {}).values():
+            if t.get("session") == u:
+                t["session"] = new
+
     # "held" = a parked wrapper shell owns it; same liveness rule as running,
     # so closing a parked tab releases its session
     for u, s in sess.items():
@@ -628,8 +670,14 @@ elif cmd == "profiles":
 elif cmd == "end":
     u = args[0]
     if u in sess:
-        sess[u].update(status="ended", last_used=time.time())
-        sess[u].pop("interrupted", None)   # a clean exit is not an interruption
+        # run_claude ends the id it launched; if claude switched conversation
+        # on the way, prune moved "running" to the new one under the same
+        # wrapper pid, so end that too or restore would bring it back
+        w = sess[u].get("pid")
+        for v, s in sess.items():
+            if v == u or (w and s.get("pid") == w and s.get("status") == "running"):
+                s.update(status="ended", last_used=time.time())
+                s.pop("interrupted", None)   # a clean exit is not an interruption
 elif cmd == "interrupted":
     # cut off in the last 7 days and not open anywhere now: "<uuid>\t<cwd>",
     # most recently interrupted first
@@ -645,6 +693,12 @@ elif cmd == "bound":
     if u and sess.get(u, {}).get("status") == "ended" and u not in open_now \
        and os.path.exists(os.path.join(projdir, u + ".jsonl")):
         out = u
+elif cmd == "pidof":
+    # the claude process on this conversation now, if any
+    out = next((str(p) for p, (u, _) in claudes.items() if u == args[0]), "")
+elif cmd == "conv":
+    # the conversation the claude child of this process (a tmux pane) is on now
+    out = next((u for u, pp in claudes.values() if pp == int(args[0] or 0)), "")
 elif cmd == "bind":
     tid, u = args
     if u in sess:
@@ -743,8 +797,8 @@ set_title() { # [profile] — default: what a new session here would use
 # runs claude as a child of the pane's own process, so match on its parent)
 tmux_session_of() { # <uuid>
   local live pane
-  [ -n "${TMUX_BIN:-}" ] && [ -n "$1" ] || return 0   # "" would match any claude
-  live=$(pgrep -f "^claude .*$1" | head -1)
+  [ -n "${TMUX_BIN:-}" ] && [ -n "$1" ] || return 0
+  live=$(state pidof "$1")   # by what it is on now, not its argv
   [ -n "$live" ] || return 0
   pane=$(ps -o ppid= -p "$live" | tr -d ' ')
   "$TMUX_BIN" list-panes -a -F '#{pane_pid} #{session_name}' 2>/dev/null \
@@ -757,8 +811,7 @@ uuid_in_session() { # <session name>
   # "=name:" — display-message wants a pane target; a bare "=name" prints nothing
   pane=$("$TMUX_BIN" display-message -p -t "=$1:" '#{pane_pid}' 2>/dev/null)
   [ -n "$pane" ] || return 0
-  ps -o args= -p "$(pgrep -P "$pane" -f '^claude ' | head -1)" 2>/dev/null \
-    | grep -oE -- '--(resume|session-id) [0-9a-f-]{36}' | head -1 | cut -d' ' -f2
+  state conv "$pane"
 }
 
 # run claude in foreground, keep state current around it
@@ -768,7 +821,7 @@ run_claude() { # <uuid> <args...>
   # tab no longer ends Claude, so "resume what this tab had" can find it still
   # running (2026-12-18: two copies of one conversation). Go to that copy.
   local live s
-  live=$(pgrep -f "^claude .*$uuid" | head -1)
+  live=$(state pidof "$uuid")
   if [ -n "$live" ]; then
     s=$(tmux_session_of "$uuid")
     if [ -n "$s" ] && [ -n "${TMUX:-}" ]; then
