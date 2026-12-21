@@ -493,6 +493,9 @@ browser_pid() {
 # create (prints the new window's tab id), minimize <tab>, keep <tab>, close <tab>. Windows
 # `create` opened are listed one "<identity> <windowId>" per line in $ROOT/agent-windows,
 # and close refuses anything not listed, so a wrong tab id cannot close the user's window.
+# The file is only ever appended to: close adds "- <identity> <windowId>", and an entry's last
+# line decides. Agents open and close windows at the same time, and rewriting the whole list
+# dropped each other's entries, so close refused its own agent's window (2026-12-21).
 #
 # keep: start a detached keeper that holds Emulation.setFocusEmulationEnabled on the tab for
 # the window's life. A minimized window otherwise reports document.visibilityState
@@ -505,7 +508,7 @@ browser_pid() {
 window_cdp() {
   CW_OP="$1" CW_PORT="$2" CW_NAME="$3" CW_TAB="${4:-}" CW_REG="$ROOT/agent-windows" \
     node --input-type=module - <<'JS'
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, appendFileSync, existsSync } from 'node:fs';
 const { CW_OP: op, CW_PORT: port, CW_NAME: name, CW_TAB: tab, CW_REG: reg } = process.env;
 const v = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
 const ws = new WebSocket(v.webSocketDebuggerUrl);
@@ -516,7 +519,11 @@ const cdp = (method, params = {}) => new Promise((ok, bad) => {
   const id = ++seq; waiting.set(id, (m) => m.error ? bad(new Error(`${method}: ${m.error.message}`)) : ok(m.result));
   ws.send(JSON.stringify({ id, method, params }));
 });
-const lines = existsSync(reg) ? readFileSync(reg, 'utf8').split('\n').filter(Boolean) : [];
+const open = new Set();
+for (const l of existsSync(reg) ? readFileSync(reg, 'utf8').split('\n').filter(Boolean) : []) {
+  if (l.startsWith('- ')) open.delete(l.slice(2)); else open.add(l);
+}
+const lines = [...open];
 // The keeper's body. Shipped to a detached node via its source text (Function#toString),
 // so it must stay self-contained: no references to anything outside this function.
 //
@@ -635,7 +642,7 @@ try {
   if (op === 'create') {
     // The #fragment is a one-off marker, so `window` can prove its session landed on this tab.
     const { targetId } = await cdp('Target.createTarget', { url: `about:blank#${process.env.CW_MARK || ''}`, newWindow: true, background: true, windowState: 'minimized' });
-    writeFileSync(reg, [...lines, `${name} ${await winOf(targetId)}`].join('\n') + '\n');
+    appendFileSync(reg, `${name} ${await winOf(targetId)}\n`);
     console.log(targetId);
   } else if (op === 'minimize') {
     await cdp('Browser.setWindowBounds', { windowId: await winOf(tab), bounds: { windowState: 'minimized' } });
@@ -729,7 +736,7 @@ try {
     for (const t of targetInfos.filter((t) => t.type === 'page')) {
       if (await winOf(t.targetId).catch(() => null) === win) { await cdp('Target.closeTarget', { targetId: t.targetId }); closed++; }
     }
-    writeFileSync(reg, lines.filter((l) => l !== entry).map((l) => l + '\n').join(''));
+    appendFileSync(reg, `- ${entry}\n`);
     console.log(`closed window ${win} (${closed} tab${closed === 1 ? '' : 's'})`);
   }
 } catch (e) { console.error(e.message); process.exitCode = 1; }
