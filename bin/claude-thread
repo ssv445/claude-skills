@@ -636,6 +636,15 @@ def prune():
     for t in [t for t, v in st.get("threads", {}).items()
               if v.get("updated", 0) < cutoff]:
         del st["threads"][t]
+    # A relative cwd can't be resumed or restored and matches no folder; drop
+    # such records (2026-12-21, found by wh-manager: seven "." entries from
+    # 18 Dec, writer unknown). start/claim store absolute paths from now on.
+    for u in [u for u, s in sess.items()
+              if s.get("status") == "ended" and not os.path.isabs(s.get("cwd") or "/")]:
+        del sess[u]
+    for t in [t for t, v in st.get("threads", {}).items()
+              if not os.path.isabs(v.get("cwd") or "/")]:
+        del st["threads"][t]
 
 prune()
 out = ""
@@ -661,6 +670,7 @@ def activity(projdir, u):
 
 if cmd == "claim":
     cwd, projdir, tid = args
+    cwd = os.path.abspath(cwd)   # never store a relative path (see prune)
     cands = [(u, s) for u, s in sess.items()
              if s.get("cwd") == cwd and s.get("status") == "ended"
              and u not in open_now  # never resume a session already open elsewhere
@@ -681,6 +691,7 @@ if cmd == "claim":
         out = u
 elif cmd == "start":
     u, cwd, tid, *rest = args
+    cwd = os.path.abspath(cwd)   # never store a relative path (see prune)
     sess.setdefault(u, {}).update(cwd=cwd, status="running", pid=pid,
                                   last_used=time.time())
     sess[u].pop("interrupted", None)   # running again: nothing left to restore
