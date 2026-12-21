@@ -166,6 +166,33 @@ EOF
   state interrupted >/dev/null
   state end "$A" >/dev/null
   check "R4: a clean exit clears it" "" "$(state interrupted)"
+
+  # relative cwds: prune drops ended records and tab bindings that have one;
+  # start/claim store an absolute path even when handed "."
+  python3 - <<'EOF'
+import json, os, time
+p = os.path.expanduser("~/.claude-thread/state.json")
+st = json.load(open(p))
+st["sessions"]["rel-ended"] = {"cwd": ".", "status": "ended", "pid": 1}
+st.setdefault("threads", {})["term-rel"] = {
+    "session": "rel-ended", "cwd": ".", "updated": time.time()}
+json.dump(st, open(p, "w"), indent=2)
+EOF
+  state interrupted >/dev/null
+  local rel; rel=$(python3 -c "
+import json, os
+st = json.load(open(os.path.expanduser('~/.claude-thread/state.json')))
+print('rel-ended' in st['sessions'], 'term-rel' in st['threads'], '$A' in st['sessions'])")
+  check "AC1: prune drops a relative-cwd record and its tab, keeps the rest" \
+        "False False True" "$rel"
+  mkdir -p "$SB/relproj"
+  (cd "$SB/relproj" && state start rel-new . term-rel2 >/dev/null)
+  rel=$(python3 -c "
+import json, os
+st = json.load(open(os.path.expanduser('~/.claude-thread/state.json')))
+print(st['sessions']['rel-new']['cwd'], st['threads']['term-rel2']['cwd'])")
+  check "AC2: start with '.' stores the absolute folder" \
+        "$(cd "$SB/relproj" && pwd -P) $(cd "$SB/relproj" && pwd -P)" "$rel"
   rm -rf "$SB"
 }
 
