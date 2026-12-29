@@ -300,11 +300,16 @@ ask_main() {
 # counts: the 5-hour limit is gone (Shyam, 2026-11-01). --pick prints just the
 # account to use: the logged-in profile with the most headroom, else main, else
 # "none". A logged-in account with no reading, or a reading older than its
-# window's reset, gets probed (if the probe fails, a reset window counts as 0%): one Haiku message, no tools,
+# window's reset, gets probed: one Haiku message, no tools,
 # `-p --output-format stream-json`, whose rate_limit_event carries the 7-day
 # utilization (~$0.01; a rejected one at the limit costs $0). Transcripts never
 # record rate limits, so this and the statusline are the only sources
-# (checked 2026-11-01). --no-probe skips it.
+# (checked 2026-11-01). --no-probe skips it. A probe that brings back no reading
+# means the account can't run Claude now (plan ended, payment past due, signed
+# out server-side): it is never picked until a probe works again. It used to
+# count as 0% used, so --pick kept sending work to a dead account (2026-12-29:
+# sunder-verma, "plan has ended or a payment is past due"). With --no-probe a
+# reset window still counts as 0%: nothing was checked.
 QUOTA_LIMIT="${CLAUDE_QUOTA_LIMIT:-90}"   # 7-day % that counts as full
 quota_cmd() {
   local rows="" d name pick="" probe=1 a
@@ -329,7 +334,8 @@ do_probe, claude_bin = sys.argv[4] == "1", sys.argv[5]
 now = time.time()
 
 def probe(name, d):
-    """One-message run on that account; cache its 7-day window like the statusline does."""
+    """One-message run on that account; cache its 7-day window like the statusline
+    does. False when no reading came back."""
     env = dict(os.environ)
     env.pop("CLAUDE_CONFIG_DIR", None)
     if name != "main":
@@ -341,7 +347,7 @@ def probe(name, d):
                  "--output-format", "stream-json", "--verbose", "Reply with: ok"],
                 cwd=cwd, env=env, capture_output=True, text=True, timeout=120).stdout
     except Exception:
-        return
+        return False
     for line in out.splitlines():
         try:
             ev = json.loads(line)
@@ -356,7 +362,8 @@ def probe(name, d):
             with open(tmp, "w") as fh:
                 json.dump(rec, fh)
             os.replace(tmp, f"{d}/usage.json")
-            return
+            return True
+    return False
 
 def stale(path):
     """No reading, or one from a window that has since reset: its % says nothing
@@ -382,14 +389,13 @@ accts = []
 for line in sys.argv[3].splitlines():
     name, d, email = line.split("\t")
     logged = "1" if email else "0"
-    if do_probe and logged == "1" and stale(f"{d}/usage.json"):
-        probe(name, d)
+    dead = do_probe and logged == "1" and stale(f"{d}/usage.json") and not probe(name, d)
     try:
         u = json.load(open(f"{d}/usage.json"))
     except Exception:
         u = None
     sd = (u or {}).get("seven_day") or {}
-    accts.append(dict(name=name, logged=logged == "1", email=email,
+    accts.append(dict(name=name, logged=logged == "1", email=email, dead=dead,
                       week=window(sd) if u else None, resets=sd.get("resets_at"),
                       seen=ago(u["updated_at"]) if u and u.get("updated_at") else "never"))
 
@@ -398,7 +404,7 @@ for a in accts:
     a["dup"] = a["name"] != "main" and a["logged"] and a["email"] == main["email"]
 
 def usable(a):
-    return a["logged"] and not a["dup"] and (a["week"] is None or a["week"] < limit)
+    return a["logged"] and not a["dup"] and not a["dead"] and (a["week"] is None or a["week"] < limit)
 
 # known headroom first (lowest %), then profiles with no reading yet
 profiles = sorted((a for a in accts if a["name"] != "main" and usable(a)),
@@ -423,6 +429,7 @@ ew = max([len("email")] + [len(a["email"]) for a in accts]) + 2
 print(f"{'account':<16}{'email':<{ew}}{'7d':>6}  {'resets':<30}reading")
 for a in accts:
     note = ("  (logged out)" if not a["logged"] else
+            "  (check failed: plan ended, payment due or signed out; skipped)" if a["dead"] else
             f"  (SAME ACCOUNT AS MAIN: skipped; fix with: cld profile login {a['name']})" if a["dup"] else "")
     print(f"{a['name']:<16}{a['email'] or '-':<{ew}}{fmt(a['week']):>6}  {reset(a['resets']):<30}{a['seen']}{note}")
 print(f"→ use: {choice}   (full at {limit:.0f}%; '?' = no reading yet)")

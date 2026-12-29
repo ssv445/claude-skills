@@ -536,6 +536,8 @@ fi
 # the probe: log which account ran, answer with a rate_limit_event like the real one
 if [ "$1" = -p ]; then
   echo "${CLAUDE_CONFIG_DIR:-main}" >> "$PROBE_LOG"
+  # an account whose plan ended: a result with an error, no rate_limit_event
+  [ -n "${PROBE_DEAD:-}" ] && { echo '{"type":"result","is_error":true}'; exit 1; }
   printf '{"type":"system"}\n{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"seven_day":{"utilization":%s,"resetsAt":%s}}}}\n{"type":"result"}\n' \
     "${PROBE_UTIL:-0.3}" "$(( $(date +%s) + 7200 ))"
 fi
@@ -607,6 +609,15 @@ EOF
   rm "$PROFILES_ROOT/dev/usage.json" "$PROFILES_ROOT/dev/.loggedin"; : > "$PROBE_LOG"
   quota_cmd >/dev/null
   check "Q17: a logged-out profile is never probed" "0" "$(wc -l < "$PROBE_LOG" | tr -d ' ')"
+  : > "$PROFILES_ROOT/dev/.loggedin"; usage "$HOME/.claude" 50
+  usage "$PROFILES_ROOT/dev" 10 "$past"
+  check "Q18: a profile whose probe fails is not picked (plan ended)" "main" \
+        "$(PROBE_DEAD=1 quota_cmd --pick)"
+  check "Q18b: the table says why" "1" \
+        "$(PROBE_DEAD=1 quota_cmd | grep -E '^dev ' | grep -c 'check failed')"
+  rm "$PROFILES_ROOT/dev/usage.json"
+  check "Q18c: nor one with no reading whose probe fails" "main" "$(PROBE_DEAD=1 quota_cmd --pick)"
+  check "Q18d: once a probe works again it is picked" "dev" "$(quota_cmd --pick)"
   rm -rf "$SB"; export HOME="$ORIG_HOME"; unset PROBE_LOG
 }
 
